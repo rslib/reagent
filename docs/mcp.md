@@ -13,6 +13,18 @@ reagent -p "list the issues" --mcp -slack    # remove one
 reagent -p "list the issues" --no-mcp        # start none
 ```
 
+## Saved tool lists
+
+Each server's tool list is saved in `mcp-tools/<name>.json` in the state folder (`$XDG_STATE_HOME/reagent`, else `~/.local/state/reagent`).
+A run that finds a saved list does not wait for that server.
+The model sees the saved tools at once, and a call to one of them waits for that server only.
+The start line then reads `reagent: mcp linear starting (70 tools saved)`.
+
+A run still waits, up to 10 seconds, for a server that has no saved list yet or that has `direct` tools.
+When the server answers with a different list, the run uses the new one and saves it for the next run.
+A changed URL or command does not use the old list.
+The file holds the tools and a hash of the URL or command, never a header or an `env` value.
+
 ## `--mcp-spec`
 
 `--mcp-spec <json>` starts one server that `mcp.toml` does not name, and it may

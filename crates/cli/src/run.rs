@@ -2816,6 +2816,9 @@ fn parked_questions(dir: &std::path::Path) -> Result<usize, String> {
 /// How long a run waits for its MCP servers before it starts without them.
 const STARTUP_WAIT: Duration = Duration::from_secs(10);
 
+/// The folder of the state folder that holds each MCP server's saved tool list.
+const MCP_CACHE: &str = "mcp-tools";
+
 /// How many direct MCP tools a run adds before it warns once about the tokens.
 const MANY_DIRECT: usize = 75;
 
@@ -2855,9 +2858,16 @@ async fn start_servers(args: &Args, cancel: &CancellationToken) -> Option<reagen
         return None;
     }
     let auth_dir = reagent_config::auth::dir().ok();
-    let servers = reagent_mcp::Servers::start(&args.mcp_servers, auth_dir);
+    // A server whose tool list a past run saved is described from that list,
+    // so the run waits only for the servers it knows nothing of yet.
+    let servers = match auth_dir.as_ref().map(|dir| dir.join(MCP_CACHE)) {
+        Some(cache) => {
+            reagent_mcp::Servers::start_cached(&args.mcp_servers, auth_dir, &cache).await
+        }
+        None => reagent_mcp::Servers::start(&args.mcp_servers, auth_dir),
+    };
     tokio::select! {
-        () = servers.wait_ready(STARTUP_WAIT) => {}
+        () = servers.wait_listed(STARTUP_WAIT) => {}
         () = cancel.cancelled() => {}
     }
     for state in servers.snapshot() {
@@ -2879,6 +2889,10 @@ async fn start_servers(args: &Args, cancel: &CancellationToken) -> Option<reagen
                     Some(direct) if direct != &McpDirect::None => eprintln!(
                         "reagent: mcp {} starting; its direct tools are left out of this run",
                         state.name
+                    ),
+                    _ if state.saved > 0 => eprintln!(
+                        "reagent: mcp {} starting ({} tools saved)",
+                        state.name, state.saved
                     ),
                     _ => eprintln!("reagent: mcp {} starting", state.name),
                 }

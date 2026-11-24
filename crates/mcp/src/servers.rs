@@ -20,7 +20,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::AuthStore;
-use crate::client::{Client, StdioSpec, Tool};
+use crate::cache;
+use crate::client::{Client, StdioSpec, Tool, same_tools};
 use crate::http::{HttpSpec, expand_env};
 
 /// The prefix of every name a server's tool is exposed under.
@@ -77,6 +78,20 @@ struct Entry {
     /// Which of its tools the request offers as tools of their own.
     direct: McpDirect,
     status: Status,
+    /// Where its tool list is saved, when the set keeps one.
+    cache: Option<Cached>,
+    /// The tools of the last run, offered while it starts.
+    saved: Option<Arc<[Tool]>>,
+}
+
+/// A server's cache, and the tool list it held at start.
+type SavedList = (Option<Cached>, Option<Arc<[Tool]>>);
+
+/// Where one server's tool list is saved, and what it was saved for.
+#[derive(Clone)]
+struct Cached {
+    path: PathBuf,
+    source: String,
 }
 
 /// The state every handle of one set shares.
@@ -147,13 +162,38 @@ impl Inner {
 
     /// Notes that server `index` failed with `reason`.
     fn failed(&self, index: usize, reason: String) {
-        self.state().servers[index].status = Status::Failed(reason);
+        let mut state = self.state();
+        state.servers[index].status = Status::Failed(reason);
+        let before = state.exposed.len();
+        state.exposed.retain(|_, (owner, _)| *owner != index);
+        if state.exposed.len() != before {
+            state.generation += 1;
+        }
+        drop(state);
         self.tell();
     }
 }
 
 /// Sets the tools of server `index` in `state`, replacing the ones it had.
 fn relist(state: &mut State, index: usize, client: Arc<Client>, tools: Arc<[Tool]>) {
+    let entry = &mut state.servers[index];
+    if matches!(entry.status, Status::Starting)
+        && entry
+            .saved
+            .as_ref()
+            .is_some_and(|saved| same_tools(saved, &tools))
+    {
+        // The names are already exposed and described, so nothing moved.
+        entry.status = Status::Ready { client, tools };
+        return;
+    }
+    expose(state, index, &tools);
+    state.servers[index].status = Status::Ready { client, tools };
+    state.generation += 1;
+}
+
+/// Exposes the names of `tools` as server `index`'s, in place of the ones it had.
+fn expose(state: &mut State, index: usize, tools: &[Tool]) {
     let prefix = state.servers[index].prefix.clone();
     state.exposed.retain(|_, (owner, _)| *owner != index);
     let mut warnings = Vec::new();
@@ -168,8 +208,6 @@ fn relist(state: &mut State, index: usize, client: Arc<Client>, tools: Arc<[Tool
         state.exposed.insert(exposed, (index, tool.name.clone()));
     }
     state.warnings.extend(warnings);
-    state.servers[index].status = Status::Ready { client, tools };
-    state.generation += 1;
 }
 
 /// A ready server as a refresh reads it: its index, connection, tools and
@@ -198,6 +236,8 @@ pub struct ServerState {
     pub name: String,
     /// Where the server is.
     pub status: ServerStatus,
+    /// How many tools its saved list holds, offered while it starts.
+    pub saved: usize,
 }
 
 /// Where one server is.
@@ -215,6 +255,37 @@ impl Servers {
     /// Starts each of `servers` in the background, taking a login from
     /// `auth_dir` where a server has one.
     pub fn start(servers: &[(String, McpServer)], auth_dir: Option<PathBuf>) -> Servers {
+        Self::launch(servers, auth_dir, Vec::new())
+    }
+
+    /// Starts each of `servers` like [`Servers::start`], and keeps each one's
+    /// tool list in `cache_dir`: a server whose list is saved there offers
+    /// those tools at once, and a call to one waits for that server only.
+    pub async fn start_cached(
+        servers: &[(String, McpServer)],
+        auth_dir: Option<PathBuf>,
+        cache_dir: &Path,
+    ) -> Servers {
+        let mut saved = Vec::with_capacity(servers.len());
+        for (name, server) in servers {
+            let cached = Cached {
+                path: cache::path(cache_dir, name),
+                source: cache::source(server),
+            };
+            let tools = cache::read(&cached.path, &cached.source).await;
+            saved.push((cached, tools));
+        }
+        Self::launch(servers, auth_dir, saved)
+    }
+
+    /// Starts `servers`, with the cache and saved list of each, in order, or
+    /// none when `saved` is empty.
+    fn launch(
+        servers: &[(String, McpServer)],
+        auth_dir: Option<PathBuf>,
+        saved: Vec<(Cached, Option<Arc<[Tool]>>)>,
+    ) -> Servers {
+        let mut saved = saved.into_iter();
         let mut entries = Vec::with_capacity(servers.len());
         let mut specs = Vec::with_capacity(servers.len());
         for (name, server) in servers {
@@ -229,27 +300,52 @@ impl Servers {
                     Ok(_) => Status::Starting,
                     Err(reason) => Status::Failed(reason.clone()),
                 },
+                cache: None,
+                saved: None,
             });
+            if let Some((cached, tools)) = saved.next()
+                && let Some(entry) = entries.last_mut()
+            {
+                entry.cache = Some(cached);
+                entry.saved = tools.filter(|_| built.is_ok());
+            }
             specs.push(built);
         }
         let (changed, _) = watch::channel(FIRST_GENERATION);
+        let mut state = State {
+            servers: entries,
+            exposed: BTreeMap::new(),
+            warnings: Vec::new(),
+            generation: FIRST_GENERATION,
+        };
+        for index in 0..state.servers.len() {
+            if let Some(tools) = state.servers[index].saved.clone() {
+                expose(&mut state, index, &tools);
+            }
+        }
+        let caches: Vec<SavedList> = state
+            .servers
+            .iter()
+            .map(|entry| (entry.cache.clone(), entry.saved.clone()))
+            .collect();
         let inner = Arc::new(Inner {
-            state: Mutex::new(State {
-                servers: entries,
-                exposed: BTreeMap::new(),
-                warnings: Vec::new(),
-                generation: FIRST_GENERATION,
-            }),
+            state: Mutex::new(state),
             changed,
         });
-        for (index, built) in specs.into_iter().enumerate() {
+        for (index, (built, (cached, saved))) in specs.into_iter().zip(caches).enumerate() {
             let Ok(built) = built else {
                 continue;
             };
             let inner = Arc::clone(&inner);
             tokio::spawn(async move {
                 match connect(built).await {
-                    Ok((client, tools)) => inner.relist(index, Arc::new(client), tools),
+                    Ok((client, tools)) => {
+                        inner.relist(index, Arc::new(client), Arc::clone(&tools));
+                        let fresh = saved.is_none_or(|saved| !same_tools(&saved, &tools));
+                        if let Some(cached) = cached.filter(|_| fresh) {
+                            cache::write(&cached.path, &cached.source, &tools).await;
+                        }
+                    }
                     Err(reason) => inner.failed(index, reason),
                 }
             });
@@ -302,6 +398,21 @@ impl Servers {
 
     /// Waits until no server is starting, or `limit` passes.
     pub async fn wait_ready(&self, limit: Duration) {
+        self.wait_while(limit, |_| true).await;
+    }
+
+    /// Waits until every starting server has a saved tool list and offers no
+    /// direct tool, or `limit` passes: a run needs nothing more before its
+    /// first request, since a call to a saved tool waits for its server.
+    pub async fn wait_listed(&self, limit: Duration) {
+        self.wait_while(limit, |entry| {
+            entry.saved.is_none() || entry.direct != McpDirect::None
+        })
+        .await;
+    }
+
+    /// Waits while a starting server matches `holds`, or until `limit` passes.
+    async fn wait_while(&self, limit: Duration, holds: impl Fn(&Entry) -> bool) {
         let deadline = Instant::now() + limit;
         let mut changed = self.inner.changed.subscribe();
         loop {
@@ -310,7 +421,7 @@ impl Servers {
                 state
                     .servers
                     .iter()
-                    .any(|entry| matches!(entry.status, Status::Starting))
+                    .any(|entry| matches!(entry.status, Status::Starting) && holds(entry))
             };
             if !starting {
                 return;
@@ -369,6 +480,7 @@ impl Servers {
             .iter()
             .map(|entry| ServerState {
                 name: entry.name.clone(),
+                saved: entry.saved.as_ref().map_or(0, |tools| tools.len()),
                 status: match &entry.status {
                     Status::Starting => ServerStatus::Starting,
                     Status::Ready { tools, .. } => ServerStatus::Ready(Arc::clone(tools)),
@@ -435,22 +547,38 @@ impl Servers {
         adapters
     }
 
-    /// The adapter of every ready tool, in server and tool order.
+    /// The adapter of every ready tool, and of every saved tool of a server
+    /// still starting, in server and tool order.
     pub fn adapters(&self) -> Vec<McpTool> {
         let state = self.inner.state();
         let mut adapters: Vec<McpTool> = Vec::with_capacity(state.exposed.len());
-        for (exposed, (index, _)) in &state.exposed {
-            let Status::Ready { client, tools } = &state.servers[*index].status else {
-                continue;
-            };
-            if let Ok(adapter) = adapter(&state, exposed, client, tools) {
-                adapters.push(adapter);
+        for (exposed, (index, name)) in &state.exposed {
+            let entry = &state.servers[*index];
+            match (&entry.status, &entry.saved) {
+                (Status::Ready { client, tools }, _) => {
+                    if let Ok(adapter) = adapter(&state, exposed, client, tools) {
+                        adapters.push(adapter);
+                    }
+                }
+                (Status::Starting, Some(saved)) => {
+                    if let Some(tool) = saved.iter().find(|tool| &tool.name == name) {
+                        adapters.push(McpTool::new(
+                            exposed,
+                            tool,
+                            Target::Saved(Arc::downgrade(&self.inner)),
+                            &entry.name,
+                            entry.timeout,
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
         adapters
     }
 
-    /// The exposed names of the ready tools, sorted.
+    /// The exposed names of the ready tools and of the saved tools of the
+    /// servers still starting, sorted.
     pub fn names(&self) -> Vec<String> {
         let state = self.inner.state();
         state.exposed.keys().cloned().collect()
@@ -518,7 +646,7 @@ fn adapter(
     Ok(McpTool::new(
         exposed,
         tool,
-        Arc::clone(client),
+        Target::Live(Arc::downgrade(client)),
         &entry.name,
         entry.timeout,
     ))
@@ -631,6 +759,15 @@ async fn connect(built: Built) -> Result<(Client, Arc<[Tool]>), String> {
     }
 }
 
+/// Where an adapter's calls go.
+enum Target {
+    /// The connection, which the set of servers owns.
+    Live(Weak<Client>),
+    /// The set, whose server was still starting when the adapter was made
+    /// from its saved list: a call waits for the server and runs its tool.
+    Saved(Weak<Inner>),
+}
+
 /// One MCP tool, as the agent's tool interface sees it.
 pub struct McpTool {
     spec: ToolSpec,
@@ -640,8 +777,8 @@ pub struct McpTool {
     server: String,
     /// How long one call may take, as the server's entry says.
     timeout: Duration,
-    /// The connection, which the set of servers owns.
-    client: Weak<Client>,
+    /// Where its calls go.
+    target: Target,
     read_only: bool,
     returns: &'static str,
     output_schema: Option<Value>,
@@ -649,13 +786,7 @@ pub struct McpTool {
 
 impl McpTool {
     /// The adapter of `tool`, which the server `server` exposes as `exposed`.
-    fn new(
-        exposed: &str,
-        tool: &Tool,
-        client: Arc<Client>,
-        server: &str,
-        timeout: Duration,
-    ) -> Self {
+    fn new(exposed: &str, tool: &Tool, target: Target, server: &str, timeout: Duration) -> Self {
         Self {
             spec: ToolSpec {
                 name: exposed.to_owned(),
@@ -665,7 +796,7 @@ impl McpTool {
             name: tool.name.clone(),
             server: server.to_owned(),
             timeout,
-            client: Arc::downgrade(&client),
+            target,
             read_only: tool
                 .annotations
                 .as_ref()
@@ -720,7 +851,19 @@ impl AgentTool for McpTool {
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
         Box::pin(async move {
-            let Some(client) = self.client.upgrade() else {
+            let client = match &self.target {
+                Target::Live(client) => client.upgrade(),
+                Target::Saved(inner) => {
+                    let Some(inner) = inner.upgrade() else {
+                        return ToolOutput::error("the MCP server is not running");
+                    };
+                    return match (Servers { inner }).tool(&self.spec.name).await {
+                        Ok(live) => live.run(args, cancel).await,
+                        Err(reason) => ToolOutput::error(reason),
+                    };
+                }
+            };
+            let Some(client) = client else {
                 return ToolOutput::error("the MCP server is not running");
             };
             let output =
@@ -765,7 +908,7 @@ mod tests {
             name: "tool".into(),
             server: "server".into(),
             timeout: Duration::from_secs(1),
-            client: Weak::new(),
+            target: Target::Live(Weak::new()),
             read_only: true,
             returns: "string",
             output_schema: None,

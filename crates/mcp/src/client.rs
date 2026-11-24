@@ -899,6 +899,50 @@ impl Entry<'_> {
     }
 }
 
+/// A tool list as `cache` writes it: the `tools/list` shape of each tool.
+#[derive(Deserialize)]
+struct Saved<'a> {
+    #[serde(borrow)]
+    source: &'a str,
+    #[serde(borrow, default)]
+    tools: Vec<Entry<'a>>,
+}
+
+/// The tools of a saved list, when it was written for `source`.
+pub(crate) fn saved_tools(bytes: &[u8], source: &str) -> Option<Vec<Tool>> {
+    let saved = serde_json::from_slice::<Saved<'_>>(bytes).ok()?;
+    (saved.source == source).then(|| saved.tools.into_iter().map(Entry::tool).collect())
+}
+
+/// Whether two lists offer the same tools, by what the model sees of them.
+pub(crate) fn same_tools(a: &[Tool], b: &[Tool]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.name == b.name
+                && a.description == b.description
+                && a.input_schema == b.input_schema
+                && a.output_schema == b.output_schema
+                && a.annotations == b.annotations
+        })
+}
+
+/// `tools` in the shape [`saved_tools`] reads, for `source`.
+pub(crate) fn save_tools(tools: &[Tool], source: &str) -> Vec<u8> {
+    let tools: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+                "outputSchema": tool.output_schema,
+                "annotations": tool.annotations,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({"source": source, "tools": tools})).unwrap_or_default()
+}
+
 /// The result of `tools/call`.
 #[derive(Deserialize)]
 struct CallResult<'a> {

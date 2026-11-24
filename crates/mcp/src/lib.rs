@@ -2,6 +2,7 @@
 
 pub mod auth;
 
+mod cache;
 mod client;
 mod error;
 mod http;
