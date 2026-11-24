@@ -437,7 +437,7 @@ async fn task_plugin_answers_an_error_when_the_helper_does_not_start() {
 }
 
 /// A cancel of the run that asked stops the helper too: the helper does not
-/// keep running the turns its script still has.
+/// go on to the replies its script still has.
 #[tokio::test]
 async fn task_plugin_cancel_stops_the_helper() {
     let home = Home::new();
@@ -446,16 +446,20 @@ async fn task_plugin_cancel_stops_the_helper() {
     tokio::fs::write(work.join("note.txt"), "the note says 42")
         .await
         .expect("the note");
-    // A helper whose run is long: one turn for each reply, and each turn reads
-    // the note again.
-    let turns = 5000;
-    let one = r#"{"text": "", "calls": [{"name": "read", "arguments": {"path": "note.txt"}}]}"#;
-    let mut replies = vec![one.to_string(); turns];
-    replies.push(r#"{"text": "all done"}"#.to_string());
+    // A helper that reads the note, then fails three times in a row: its loop
+    // waits 0.5 s, 1 s and 2 s (less a jitter of at most a quarter) before the
+    // retries, so it is still waiting when the cancel comes, however fast the
+    // machine is, and only a helper that was not stopped says "all done".
     let helper = home
         .script(
             "helper.json",
-            &format!(r#"{{"replies": [{}]}}"#, replies.join(",")),
+            r#"{"replies": [
+              {"text": "", "calls": [{"name": "read", "arguments": {"path": "note.txt"}}]},
+              {"fail": "busy"},
+              {"fail": "busy"},
+              {"fail": "busy"},
+              {"text": "all done"}
+            ]}"#,
         )
         .await;
     let parent = home
@@ -487,31 +491,23 @@ async fn task_plugin_cancel_stops_the_helper() {
         if ids.len() >= 2 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(ids.len() >= 2, "the sessions: {ids:?}");
     let helper_id = ids.last().expect("the helper").clone();
-    // Its run is going once it has tool results of its own in its journal.
-    let mut ran = 0;
+    // Its run is going once the read is in its journal; the retries come next.
     let mut seen = String::new();
     for _ in 0..600 {
         let cat = home.run(&["session", "cat", &helper_id]).await;
-        let lines = text(&cat.stdout);
-        ran = lines.matches(r#""role":"tool_result""#).count();
-        if ran >= 3 {
+        seen = text(&cat.stdout);
+        if seen.contains(r#""role":"tool_result""#) {
             break;
         }
-        seen = format!(
-            "exit {} stdout {} stderr {}",
-            cat.status,
-            lines,
-            text(&cat.stderr)
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        ran >= 3,
-        "the helper {helper_id} ran {ran} turns before the cancel: {seen}"
+        seen.contains(r#""role":"tool_result""#),
+        "the helper {helper_id} never read the note: {seen}"
     );
     let kill = Command::new("kill")
         .args(["-INT", &pid.to_string()])
@@ -520,30 +516,6 @@ async fn task_plugin_cancel_stops_the_helper() {
         .expect("kill runs");
     assert!(kill.success(), "kill -INT {pid} failed");
     let output = parent_run.wait_with_output().await.expect("the run ends");
-    // The helper's turn ends at the cancel, not when its script runs out.
-    let mut stopped = String::new();
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let cat = home.run(&["session", "cat", &helper_id]).await;
-        let lines = text(&cat.stdout);
-        if lines == stopped {
-            break;
-        }
-        stopped = lines;
-    }
-    tokio::time::sleep(Duration::from_millis(1000)).await;
-    let later = text(&home.run(&["session", "cat", &helper_id]).await.stdout);
-    assert_eq!(
-        stopped, later,
-        "the helper kept running after the cancel of the run that asked"
-    );
-    let turns_ran = later.matches(r#""role":"tool_result""#).count();
-    assert!(
-        turns_ran < 200,
-        "the helper ran {turns_ran} of its {turns} turns, so it was not stopped: exit {} stderr {}",
-        output.status,
-        text(&output.stderr)
-    );
     // The parent run ended cancelled, with the code a Ctrl+C gives.
     assert_eq!(
         output.status.code(),
@@ -551,10 +523,13 @@ async fn task_plugin_cancel_stops_the_helper() {
         "the parent run: stderr {}",
         text(&output.stderr)
     );
-    // The helper never reached the last reply of its script.
+    // A helper that was not stopped answers "all done" 3.5 s at most after its
+    // read.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let later = text(&home.run(&["session", "cat", &helper_id]).await.stdout);
     assert!(
         !later.contains("all done"),
-        "the helper reached the end of its script"
+        "the helper kept running after the cancel of the run that asked: {later}"
     );
 }
 
