@@ -101,7 +101,7 @@ A reader that counts each reply once keeps the ids it has seen, since the event 
 
 `provider` is the id the user wrote in their config, and the user names it freely.
 `preset` is the built-in kind that id is made from, so a reader can map a reply to a model maker without reading the user's config.
-The preset ids are `anthropic`, `chatgpt`, `commandcode`, `deepseek`, `freeinference`, `mistral`, `mistral-vibe`, `openai`, `opencode-go`, `openrouter`, `radius` and `synthetic`.
+The preset ids are `anthropic`, `chatgpt`, `commandcode`, `deepseek`, `freeinference`, `mistral`, `mistral-vibe`, `muse`, `openai`, `opencode-go`, `openrouter`, `radius` and `synthetic`.
 A provider the run switched to mid-run reports `preset` as null, because the run reads the preset of the provider it started on.
 
 `parentSession` is null until reagent has subagents.

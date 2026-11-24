@@ -153,7 +153,10 @@ impl OpenAiChat {
             MessageBody::build(message, PROVIDER, images, self.compat.replay_reasoning)
         })?;
         let mut parts = builder.body_parts(bodies.bodies());
-        if request.tool_choice == crate::ToolChoice::Off && !request.tools.is_empty() {
+        if self.compat.tool_choice_none
+            && request.tool_choice == crate::ToolChoice::Off
+            && !request.tools.is_empty()
+        {
             parts.lead_with(br#""tool_choice":"none","#);
         }
         Ok(parts)

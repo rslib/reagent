@@ -392,8 +392,8 @@ fn usage() -> &'static str {
         "      --provider <wire>  anthropic, openai-chat, openai-responses or pi-messages\n",
         "                       (default: anthropic)\n",
         "                       --model <name>/<id> picks a preset: anthropic, openai, chatgpt,\n",
-        "                       openrouter, opencode-go, mistral, mistral-vibe, commandcode,\n",
-        "                       deepseek, freeinference, radius or synthetic\n",
+        "                       openrouter, opencode-go, mistral, mistral-vibe, muse,\n",
+        "                       commandcode, deepseek, freeinference, radius or synthetic\n",
         "      --base-url <url>   the endpoint; default from the provider env, else built in\n",
         "      --api-key-env <name>  the env var holding the API key; never the key itself\n",
         "      --header <name:value>  an extra request header; repeatable; reserved names\n",
@@ -3086,6 +3086,7 @@ mod tests {
                 "opencode-go",
                 "mistral",
                 "mistral-vibe",
+                "muse",
                 "commandcode",
                 "deepseek",
                 "freeinference",
@@ -3186,6 +3187,10 @@ mod tests {
         assert_eq!(args.provider, Wire::Anthropic);
         let args = run(&["-p", "task", "--model", "meta/llama"]);
         assert_eq!(args.model, "meta/llama");
+        let args = run(&["-p", "task", "--model", "muse/muse-spark-1.3"]);
+        assert_eq!(args.model, "muse-spark-1.3");
+        assert_eq!(args.provider, Wire::OpenAiResponses);
+        assert_eq!(args.api_key_env.as_deref(), Some("META_API_KEY"));
         let args = run(&["-p", "task", "--model", "openai/gpt-5"]);
         assert_eq!(args.model, "gpt-5");
         assert_eq!(args.provider, Wire::OpenAiResponses);

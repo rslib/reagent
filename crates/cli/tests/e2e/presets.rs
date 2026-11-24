@@ -140,6 +140,9 @@ async fn run(config: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         "COMMANDCODE_API_KEY",
         "FREEINFERENCE_API_KEY",
         "DEEPSEEK_API_KEY",
+        "MISTRAL_API_KEY",
+        "META_API_KEY",
+        "SYNTHETIC_API_KEY",
         "RADIUS_API_KEY",
         "RADIUS_BASE_URL",
     ] {

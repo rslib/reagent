@@ -92,6 +92,7 @@ mod tests {
                 session_header: None,
                 stream_usage: true,
                 replay_reasoning: true,
+                tool_choice_none: true,
             }
         );
     }

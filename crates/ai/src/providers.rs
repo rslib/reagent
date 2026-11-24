@@ -7,6 +7,7 @@ pub mod deepseek;
 pub mod freeinference;
 pub mod mistral;
 pub mod mistral_vibe;
+pub mod muse;
 pub mod openai;
 pub mod opencode_go;
 pub mod openrouter;
@@ -104,6 +105,9 @@ pub struct Compat {
     /// `reasoning_content`, which an endpoint that refuses unknown fields
     /// must not get.
     pub replay_reasoning: bool,
+    /// Whether the endpoint takes `tool_choice` `none`; an endpoint that does
+    /// not gets no field, and the loop's own ban still holds.
+    pub tool_choice_none: bool,
 }
 
 impl Compat {
@@ -115,6 +119,7 @@ impl Compat {
         session_header: None,
         stream_usage: true,
         replay_reasoning: true,
+        tool_choice_none: true,
     };
 }
 
@@ -153,6 +158,7 @@ impl CompatOverride {
             session_header: base.session_header,
             stream_usage: base.stream_usage,
             replay_reasoning: base.replay_reasoning,
+            tool_choice_none: base.tool_choice_none,
         }
     }
 }
@@ -366,6 +372,7 @@ pub const ALL: &[&Preset] = &[
     &opencode_go::PRESET,
     &mistral::PRESET,
     &mistral_vibe::PRESET,
+    &muse::PRESET,
     &commandcode::PRESET,
     &deepseek::PRESET,
     &freeinference::PRESET,
@@ -412,7 +419,7 @@ mod tests {
     #[test]
     fn preset_read_list_reads_the_provider_shape() {
         use crate::catalog::list;
-        let expected: [(&str, crate::catalog::ReadList); 10] = [
+        let expected: [(&str, crate::catalog::ReadList); 11] = [
             ("anthropic", anthropic::read_list),
             ("openai", list::read),
             ("chatgpt", chatgpt::read_list),
@@ -423,6 +430,7 @@ mod tests {
             ("freeinference", freeinference::read_list),
             ("radius", radius::read_list),
             ("synthetic", synthetic::read_list),
+            ("muse", muse::read_list),
         ];
         for (name, read) in expected {
             let preset = get(name).expect("a preset");
