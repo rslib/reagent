@@ -604,11 +604,11 @@ fn spec(name: &str, server: &McpServer, auth_dir: Option<&Path>) -> Result<Built
         McpTransport::Http { url, headers } => Built::Http(HttpSpec {
             url: url.clone(),
             headers: expand(headers)?,
-            auth: server.oauth.as_ref().and_then(|_| {
-                auth_dir.map(|dir| AuthStore {
-                    name: name.to_string(),
-                    dir: dir.to_path_buf(),
-                })
+            // A login is saved by name, and `reagent mcp login` needs no
+            // `[servers.<name>.oauth]` table, so every HTTP server reads it.
+            auth: auth_dir.map(|dir| AuthStore {
+                name: name.to_string(),
+                dir: dir.to_path_buf(),
             }),
         }),
     })

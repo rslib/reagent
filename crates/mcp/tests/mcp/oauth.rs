@@ -7,9 +7,10 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::http::{Oauth, Server, Settings, tool};
-use reagent_config::Secret;
+use reagent_config::mcp::McpDirect;
+use reagent_config::{McpServer, McpTransport, Secret};
 use reagent_mcp::auth::{self, AuthStore, ServerAuth, Store, Token};
-use reagent_mcp::{Client, HttpSpec};
+use reagent_mcp::{Client, HttpSpec, ServerStatus, Servers};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -867,5 +868,41 @@ async fn oauth_reused_client_refused_registers_next_time() {
         server.registrations(),
         2,
         "the third login did not register again"
+    );
+}
+
+#[tokio::test]
+async fn oauth_login_is_used_without_an_oauth_table() {
+    let server = Server::start(Settings {
+        oauth: Some(Oauth::default()),
+        tools: vec![tool("echo", json!({"type": "object"}))],
+        ..Settings::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("a temp folder");
+    login(&settings(&server.url), dir.path())
+        .await
+        .expect("the login works");
+
+    let entry = McpServer {
+        transport: McpTransport::Http {
+            url: server.url.clone(),
+            headers: Vec::new(),
+        },
+        timeout: WAIT,
+        enabled: true,
+        direct: McpDirect::None,
+        oauth: None,
+    };
+    let servers = Servers::start(
+        &[("srv".to_string(), entry)],
+        Some(dir.path().to_path_buf()),
+    );
+    servers.wait_ready(WAIT).await;
+    let snapshot = servers.snapshot();
+    assert!(
+        matches!(snapshot[0].status, ServerStatus::Ready { .. }),
+        "{:?}",
+        snapshot[0].status
     );
 }
