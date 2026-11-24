@@ -764,3 +764,32 @@ export default function (reagent) {
         .expect("a tool result line");
     assert_eq!(counted["bytes"], 2, "{out}");
 }
+
+/// A served run with no state folder has no session to serve, so it warns and
+/// runs as a plain run instead of failing.
+#[tokio::test]
+async fn served_run_with_no_state_folder_runs_unsaved() {
+    let dir = state();
+    let provider = script(dir.path(), r#"{"replies": [{"text": "unsaved answer"}]}"#).await;
+    let output = Command::new(BIN)
+        .env_clear()
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("REAGENT_MODELS_DEV_URL", "http://127.0.0.1:1")
+        .current_dir(dir.path())
+        .args(["--provider", &provider, "-p", "answer"])
+        .output()
+        .await
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "exit {} stderr {stderr}",
+        output.status
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("unsaved answer"),
+        "stdout {} stderr {stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(stderr.contains("this run is not saved"), "stderr {stderr}");
+}

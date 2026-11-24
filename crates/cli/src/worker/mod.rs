@@ -136,6 +136,11 @@ pub(crate) async fn start(
         return Ok(None);
     }
     let Some(plan) = plan else {
+        // A run with no state folder has no session to serve, so a run that
+        // only serves by default goes on as a plain, unsaved run.
+        if !args.worker && !steered {
+            return Ok(None);
+        }
         return Err("a worker needs a session".to_string());
     };
     // Finding the state folder and resolving the project folder touch the
