@@ -591,6 +591,80 @@ async fn a_config_root_resolves_against_the_config_folder() {
     assert!(text.contains("config.toml"), "{text}");
 }
 
+/// The `task` plugin of this repository, copied under `root`.
+async fn task_plugin(root: &Path) {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/task");
+    let to = root.join("task");
+    tokio::fs::create_dir_all(&to).await.unwrap();
+    for name in ["package.json", "index.js", "agents.js"] {
+        tokio::fs::copy(from.join(name), to.join(name))
+            .await
+            .unwrap_or_else(|error| panic!("the plugin file {name}: {error}"));
+    }
+}
+
+/// The spec of the `task` tool the plugin registers with `config` as the
+/// config folder.
+async fn task_spec(config: &Path) -> reagent_ai::ToolSpec {
+    let _config = CONFIG.lock().await;
+    let root = temp_root();
+    task_plugin(root.path()).await;
+    let session = temp_root();
+    crate::plugin::test_config(Some(config.to_path_buf()));
+    let plugins = loaded(root.path(), session.path()).await;
+    crate::plugin::test_config(None);
+    plugins
+        .tools()
+        .into_iter()
+        .find(|tool| tool.spec().name == "task")
+        .expect("the task tool")
+        .spec()
+        .clone()
+}
+
+#[tokio::test]
+async fn the_task_tool_text_lists_the_agents_up_to_a_cap() {
+    let config = temp_root();
+    let agents = config.path().join("agents");
+    tokio::fs::create_dir_all(&agents).await.unwrap();
+    for at in 0..17 {
+        let name = format!("agent{at:02}");
+        tokio::fs::write(
+            agents.join(format!("{name}.md")),
+            format!("---\nname: {name}\ndescription: Does job {at}.\ntools: read\n---\nRole.\n"),
+        )
+        .await
+        .unwrap();
+    }
+    let spec = task_spec(config.path()).await;
+    let text = &spec.description;
+    assert!(text.contains("- agent00: Does job 0."), "{text}");
+    assert!(text.contains("- agent15: Does job 15."), "{text}");
+    assert!(!text.contains("agent16:"), "{text}");
+    assert!(text.contains("and 1 more"), "{text}");
+    assert_eq!(
+        spec.input_schema["properties"]["agent"]["type"],
+        serde_json::json!("string"),
+        "{}",
+        spec.input_schema
+    );
+}
+
+#[tokio::test]
+async fn the_task_tool_text_stays_as_it_was_with_no_agents() {
+    let config = temp_root();
+    let spec = task_spec(config.path()).await;
+    assert_eq!(
+        spec.description,
+        "Hands a self-contained job to a helper session that can only read files (read, find, grep) and returns its final answer. Use it for a search or a reading job whose details you do not need in your own context. The helper sees none of this conversation, so put everything it needs in prompt."
+    );
+    assert!(
+        spec.input_schema["properties"].get("agent").is_none(),
+        "{}",
+        spec.input_schema
+    );
+}
+
 #[tokio::test]
 async fn fs_promises_reads_in_an_async_tool() {
     let root = temp_root();

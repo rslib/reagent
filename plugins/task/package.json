@@ -7,6 +7,7 @@
     "entry": "index.js",
     "permissions": {
       "sessions": true,
+      "fs": { "read": ["$config/agents"] },
       "env": ["REAGENT_TASK_PROVIDER", "REAGENT_TASK_MODEL"]
     }
   }

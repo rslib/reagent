@@ -1,7 +1,7 @@
 //! The `task` plugin this repository ships: the helper session it starts, what
 //! that helper may do, the answer it hands back, a prompt it refuses, the
-//! provider and model it names, a cancel of the run that asked, and a start
-//! that fails.
+//! provider and model it names, a cancel of the run that asked, a start that
+//! fails, and the agent profiles of the config folder.
 //!
 //! The parent run is a `-p` run of the binary, with the plugin of
 //! `plugins/task` copied into a temporary config folder, and every provider is
@@ -67,13 +67,29 @@ impl Home {
         tokio::fs::create_dir_all(&dir)
             .await
             .expect("the plugin folder");
-        for name in ["package.json", "index.js"] {
+        for name in ["package.json", "index.js", "agents.js"] {
             let from = PathBuf::from(PLUGIN).join(name);
             let to = dir.join(name);
             tokio::fs::copy(&from, &to)
                 .await
                 .unwrap_or_else(|error| panic!("the plugin file {}: {error}", from.display()));
         }
+    }
+
+    /// Writes the agent profile `<config>/agents/<name>.md`.
+    async fn agent(&self, name: &str, body: &str) {
+        let dir = self
+            .root
+            .path()
+            .join("config")
+            .join("reagent")
+            .join("agents");
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .expect("the agents folder");
+        tokio::fs::write(dir.join(format!("{name}.md")), body)
+            .await
+            .expect("the agent file");
     }
 
     /// Writes a fake provider script and returns its `--provider` value.
@@ -216,13 +232,14 @@ fn say_script(text: &str) -> String {
 /// Runs one parent whose script asks for `prompt`, on the given environment,
 /// and answers the run's output.
 async fn ask(home: &Home, prompt: &str, env: &[(&str, &str)]) -> Output {
+    ask_with(home, &format!(r#"{{"prompt": "{prompt}"}}"#), env).await
+}
+
+/// Runs one parent whose script calls `task` with `arguments`, on the given
+/// environment, and answers the run's output.
+async fn ask_with(home: &Home, arguments: &str, env: &[(&str, &str)]) -> Output {
     home.install_task().await;
-    let parent = home
-        .script(
-            "parent.json",
-            &task_script(&format!(r#"{{"prompt": "{prompt}"}}"#)),
-        )
-        .await;
+    let parent = home.script("parent.json", &task_script(arguments)).await;
     home.run_with(
         &[
             "--json",
@@ -539,4 +556,225 @@ async fn task_plugin_cancel_stops_the_helper() {
         !later.contains("all done"),
         "the helper reached the end of its script"
     );
+}
+
+/// The text of the first user message of a journal, which is the task of a
+/// helper.
+fn first_user(records: &[Value]) -> String {
+    let first = records
+        .iter()
+        .find(|line| line["role"] == "user")
+        .expect("a user message");
+    serde_json::to_string(first).expect("the user message")
+}
+
+/// Asserts that a run ended well.
+fn succeeded(output: &Output) {
+    assert!(
+        output.status.success(),
+        "exit {} stderr {}",
+        output.status,
+        text(&output.stderr)
+    );
+}
+
+/// A profile's role prompt opens the helper's task, and its tools are the only
+/// ones the helper has.
+#[tokio::test]
+async fn task_plugin_agent_gives_the_helper_its_role_and_tools() {
+    let home = Home::new();
+    home.agent(
+        "scout",
+        "---\nname: scout\ndescription: Finds files.\ntools: read, find\n---\nYou are the scout. SCOUT-ROLE.\n",
+    )
+    .await;
+    let helper = home
+        .script(
+            "helper.json",
+            r#"{"replies": [
+              {"text": "grepping", "calls": [{"name": "grep", "arguments": {"pattern": "x"}}]},
+              {"text": "scouted"}
+            ]}"#,
+        )
+        .await;
+    let output = ask_with(
+        &home,
+        r#"{"prompt": "find the note", "agent": "scout"}"#,
+        &[("REAGENT_TASK_PROVIDER", &helper)],
+    )
+    .await;
+    succeeded(&output);
+    let parent = session_of(&output);
+    let results = tool_results(&home.records(&parent).await);
+    assert_eq!(results, vec![("scouted".to_string(), false)]);
+    let (id, records) = home.helper(&parent).await;
+    let task = first_user(&records);
+    assert!(task.contains("SCOUT-ROLE"), "the task of {id}: {task}");
+    assert!(task.contains("find the note"), "the task of {id}: {task}");
+    assert!(
+        !task.contains("read, find and grep"),
+        "the default role is in the task of {id}: {task}"
+    );
+    let refused = tool_results(&records);
+    assert!(
+        refused
+            .iter()
+            .any(|(content, error)| *error && content.contains("unknown tool `grep`")),
+        "the helper {id} ran grep: {refused:?}"
+    );
+}
+
+/// The provider and the model of a profile win over the two variables.
+#[tokio::test]
+async fn task_plugin_agent_names_its_provider_and_model() {
+    let home = Home::new();
+    let own = home
+        .script("own.json", &say_script("from the profile"))
+        .await;
+    let other = home
+        .script("other.json", &say_script("from the variable"))
+        .await;
+    home.agent(
+        "reviewer",
+        &format!(
+            "---\nname: reviewer\ndescription: Reviews a diff.\ntools: [read, grep]\nprovider: {own}\nmodel: profile-model\n---\nYou review.\n"
+        ),
+    )
+    .await;
+    let output = ask_with(
+        &home,
+        r#"{"prompt": "review it", "agent": "reviewer"}"#,
+        &[
+            ("REAGENT_TASK_PROVIDER", &other),
+            ("REAGENT_TASK_MODEL", "variable-model"),
+        ],
+    )
+    .await;
+    succeeded(&output);
+    let parent = session_of(&output);
+    let results = tool_results(&home.records(&parent).await);
+    assert_eq!(results, vec![("from the profile".to_string(), false)]);
+    let (id, records) = home.helper(&parent).await;
+    let header = records
+        .iter()
+        .find(|line| line["type"] == "header")
+        .unwrap_or_else(|| panic!("no header in the journal of {id}"));
+    assert_eq!(header["model"], "profile-model", "the header: {header}");
+}
+
+/// A name no profile has is an error that lists the names there are, and no
+/// helper starts.
+#[tokio::test]
+async fn task_plugin_unknown_agent_lists_the_known_ones() {
+    let home = Home::new();
+    for name in ["scout", "reviewer"] {
+        home.agent(
+            name,
+            &format!(
+                "---\nname: {name}\ndescription: A {name}.\ntools: read\n---\nYou are a {name}.\n"
+            ),
+        )
+        .await;
+    }
+    let helper = home.script("helper.json", &say_script("found it")).await;
+    let output = ask_with(
+        &home,
+        r#"{"prompt": "find it", "agent": "nobody"}"#,
+        &[("REAGENT_TASK_PROVIDER", &helper)],
+    )
+    .await;
+    succeeded(&output);
+    let parent = session_of(&output);
+    let results = tool_results(&home.records(&parent).await);
+    assert_eq!(results.len(), 1, "the tool results: {results:?}");
+    let (said, failed) = &results[0];
+    assert!(failed, "the task call did not fail: {results:?}");
+    assert!(said.contains("no agent nobody"), "{said}");
+    assert!(said.contains("reviewer, scout"), "{said}");
+    assert_eq!(home.sessions().await, vec![parent], "a helper started");
+}
+
+/// A profile file that is wrong is an error that names the file and the reason
+/// when a call asks for it, and the other profiles still work.
+#[tokio::test]
+async fn task_plugin_bad_agent_file_is_an_error_of_its_own() {
+    let home = Home::new();
+    home.agent(
+        "broken",
+        "---\nname: broken\ndescription: Broken.\ntools: read\ncolour: red\n---\nYou are broken.\n",
+    )
+    .await;
+    home.agent(
+        "scout",
+        "---\nname: scout\ndescription: Finds files.\ntools: read\n---\nYou scout.\n",
+    )
+    .await;
+    let helper = home.script("helper.json", &say_script("scouted")).await;
+    home.install_task().await;
+    let parent = home
+        .script(
+            "parent.json",
+            r#"{"replies": [
+              {"text": "one", "calls": [{"name": "task", "arguments": {"prompt": "go", "agent": "broken"}}]},
+              {"text": "two", "calls": [{"name": "task", "arguments": {"prompt": "go", "agent": "scout"}}]},
+              {"text": "done"}
+            ]}"#,
+        )
+        .await;
+    let output = home
+        .run_with(
+            &["--json", "--no-serve", "--provider", &parent, "-p", "ask"],
+            &[("REAGENT_TASK_PROVIDER", &helper)],
+        )
+        .await;
+    succeeded(&output);
+    let results = tool_results(&home.records(&session_of(&output)).await);
+    assert_eq!(results.len(), 2, "the tool results: {results:?}");
+    let (said, failed) = &results[0];
+    assert!(failed, "the broken agent did not fail: {results:?}");
+    assert!(said.contains("broken.md"), "{said}");
+    assert!(said.contains("colour"), "{said}");
+    assert_eq!(results[1], ("scouted".to_string(), false));
+}
+
+/// A profile's permission rules guard the helper: a command its allow rule
+/// names runs, and one its default denies does not.
+#[tokio::test]
+async fn task_plugin_agent_permissions_guard_the_helper() {
+    let home = Home::new();
+    home.agent(
+        "implementer",
+        "---\nname: implementer\ndescription: Makes a change.\ntools: read, bash\npermissions:\n  allow: [\"Bash(echo:*)\"]\n  default: deny\n---\nYou implement.\n",
+    )
+    .await;
+    let work = home.work().await;
+    let helper = home
+        .script(
+            "helper.json",
+            r#"{"replies": [
+              {"text": "echo", "calls": [{"name": "bash", "arguments": {"command": "echo allowed-run"}}]},
+              {"text": "touch", "calls": [{"name": "bash", "arguments": {"command": "touch made.txt"}}]},
+              {"text": "implemented"}
+            ]}"#,
+        )
+        .await;
+    let output = ask_with(
+        &home,
+        r#"{"prompt": "make it", "agent": "implementer"}"#,
+        &[("REAGENT_TASK_PROVIDER", &helper)],
+    )
+    .await;
+    succeeded(&output);
+    let parent = session_of(&output);
+    let results = tool_results(&home.records(&parent).await);
+    assert_eq!(results, vec![("implemented".to_string(), false)]);
+    let (id, records) = home.helper(&parent).await;
+    let ran = tool_results(&records);
+    assert_eq!(ran.len(), 2, "the tool results of {id}: {ran:?}");
+    assert!(
+        !ran[0].1 && ran[0].0.contains("allowed-run"),
+        "the echo of {id}: {ran:?}"
+    );
+    assert!(ran[1].1, "the touch of {id} was not refused: {ran:?}");
+    assert!(!work.join("made.txt").exists(), "the helper made a file");
 }
