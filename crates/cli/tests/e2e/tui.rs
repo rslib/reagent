@@ -134,6 +134,9 @@ impl Home {
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
             .env("XDG_STATE_HOME", self.state.path())
             .env("REAGENT_MODELS_DEV_URL", "http://127.0.0.1:1")
+            // The pty the tests draw on is a full terminal, whatever terminal
+            // runs the tests: a `TERM=dumb` around them would keep the UI inline.
+            .env("TERM", "xterm-256color")
             .env_remove("REAGENT_PROFILE")
             .current_dir(self.cwd());
         command

@@ -230,8 +230,9 @@ impl Home {
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
             .env("XDG_STATE_HOME", self.state.path())
             .env("REAGENT_MODELS_DEV_URL", "http://127.0.0.1:1")
-            // The terminal the cases draw on says it takes true color and has
-            // motion, whatever the shell this suite runs in says.
+            // The terminal the cases draw on is a full one that takes true
+            // color and has motion, whatever the shell this suite runs in says.
+            .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env_remove("NO_COLOR")
             .env_remove("NO_MOTION")
