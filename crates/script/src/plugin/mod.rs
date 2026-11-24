@@ -37,6 +37,30 @@ use tokio_util::sync::CancellationToken;
 
 use runtime::{CallReply, Job, RunReply, Served, ToolInfo};
 
+/// The config folder of reagent, which `reagent.plugin.configDir` names and a
+/// `$config` permission root resolves against.
+fn config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(named) = TEST_CONFIG.lock()
+        && let Some(config) = named.clone()
+    {
+        return Some(config);
+    }
+    reagent_config::global_dir()
+}
+
+/// The config folder the tests name, so they leave the shared environment alone.
+#[cfg(test)]
+static TEST_CONFIG: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Names the config folder `config_dir` answers, or clears the name.
+#[cfg(test)]
+pub(crate) fn test_config(config: Option<PathBuf>) {
+    if let Ok(mut named) = TEST_CONFIG.lock() {
+        *named = config;
+    }
+}
+
 /// The most times in a row a plugin may add a follow-up.
 const FOLLOW_UPS: u32 = 3;
 

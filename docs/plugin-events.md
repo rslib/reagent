@@ -243,6 +243,18 @@ A value that is not one of the above throws at `reagent.hook`.
 Each layer has its own limit, and a chain of layers is bounded by the sum of them: no layer is cut short by the limit of another.
 A layer may wait on a promise for its whole `timeoutMs`, for example while it asks a coordinator. Each piece of its JS that runs without a pause still stops after 5 s, as every plugin call does. The plugin thread serves one call at a time, so a long wait also delays the plugin's other hooks and events.
 
+## The config folder
+
+`reagent.plugin.configDir` is the config folder of reagent: `$XDG_CONFIG_HOME/reagent`, or `~/.config/reagent` when `XDG_CONFIG_HOME` is not set.
+It is `undefined` when neither variable is set.
+A path in the `fs` permission that starts with `$config` names that folder, so a plugin reads one folder of the config and not the rest:
+
+```json
+{ "reagent": { "permissions": { "fs": { "read": ["$config/agents"] } } } }
+```
+
+`$config` must be the whole first part of the path, and any other path that starts with `$` is an error at load time.
+
 ## Plugin tools
 
 `reagent.registerTool(spec)` offers a tool to the model, as a native tool is offered.

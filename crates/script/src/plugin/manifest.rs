@@ -159,6 +159,8 @@ pub(crate) enum Root {
     Session(PathBuf),
     /// The home folder plus a relative part, which may be empty.
     Home(PathBuf),
+    /// The config folder of reagent plus a relative part, which may be empty.
+    Config(PathBuf),
     /// An absolute path.
     Absolute(PathBuf),
 }
@@ -394,6 +396,17 @@ fn root(text: &str) -> Result<Root, String> {
     }
     if let Some(rest) = text.strip_prefix("~/") {
         return Ok(Root::Home(unresolved(Path::new(rest), text)?));
+    }
+    if text == "$config" {
+        return Ok(Root::Config(PathBuf::new()));
+    }
+    if let Some(rest) = text.strip_prefix("$config/") {
+        return Ok(Root::Config(unresolved(Path::new(rest), text)?));
+    }
+    if text.starts_with('$') {
+        return Err(format!(
+            "path {text:?} must be `$config` or `$config/` and a folder"
+        ));
     }
     if text.starts_with('~') {
         return Err(format!(
@@ -700,6 +713,28 @@ mod tests {
             }
         );
         assert_eq!(permissions.env, Env::None);
+    }
+
+    #[test]
+    fn permissions_a_config_root_names_the_config_folder() {
+        let permissions = permissions_of(&package(
+            r#"{"fs": {"read": ["$config", "$config/agents"]}}"#,
+        ));
+        assert_eq!(
+            permissions.fs,
+            Fs::Lists {
+                read: vec![
+                    Root::Config(PathBuf::new()),
+                    Root::Config(PathBuf::from("agents")),
+                ],
+                write: Vec::new(),
+            }
+        );
+        let reason = refused(&package(r#"{"fs": {"read": ["$configs"]}}"#));
+        assert!(reason.contains("`fs.read`"), "{reason}");
+        assert!(reason.contains("$config"), "{reason}");
+        let reason = refused(&package(r#"{"fs": {"read": ["$config/../x"]}}"#));
+        assert!(reason.contains("up a folder"), "{reason}");
     }
 
     #[test]

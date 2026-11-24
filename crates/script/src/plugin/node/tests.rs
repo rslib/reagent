@@ -553,6 +553,44 @@ async fn a_home_root_resolves_against_the_home_folder() {
     assert!(text.contains("/etc/hosts"), "{text}");
 }
 
+/// Held by every test that names the config folder: the name is one for the
+/// whole process, and `cargo test` runs the tests of one program in parallel.
+static CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn a_config_root_resolves_against_the_config_folder() {
+    let _config = CONFIG.lock().await;
+    let root = temp_root();
+    tool(
+        root.path(),
+        "configured",
+        r#"{"fs": {"read": ["$config/agents"]}}"#,
+        r#"import { readFileSync } from "fs";"#,
+        r#"const dir = reagent.plugin.configDir;
+  const note = readFileSync(`${dir}/agents/a.md`, "utf8");
+  try { readFileSync(`${dir}/config.toml`, "utf8"); return `${note}|read outside`; } catch (error) { return `${note}|${error.message}`; }"#,
+    )
+    .await;
+    let config = temp_root();
+    tokio::fs::create_dir_all(config.path().join("agents"))
+        .await
+        .unwrap();
+    tokio::fs::write(config.path().join("agents").join("a.md"), "agent note")
+        .await
+        .unwrap();
+    tokio::fs::write(config.path().join("config.toml"), "secret")
+        .await
+        .unwrap();
+    let session = temp_root();
+    crate::plugin::test_config(Some(config.path().to_path_buf()));
+    let plugins = loaded(root.path(), session.path()).await;
+    let text = text(&plugins).await;
+    crate::plugin::test_config(None);
+    assert!(text.starts_with("agent note|"), "{text}");
+    assert!(text.contains("plugin configured"), "{text}");
+    assert!(text.contains("config.toml"), "{text}");
+}
+
 #[tokio::test]
 async fn fs_promises_reads_in_an_async_tool() {
     let root = temp_root();

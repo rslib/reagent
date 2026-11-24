@@ -469,6 +469,9 @@ pub(crate) fn reagent<'js>(
     let plugin = Object::new(ctx.clone())?;
     plugin.set("name", name)?;
     plugin.set("version", version)?;
+    if let Some(dir) = super::config_dir() {
+        plugin.set("configDir", dir.to_string_lossy().as_ref())?;
+    }
     reagent.set("plugin", plugin)?;
     if let Some(answers) = &host.gateway {
         reagent.set("gateway", gateway(ctx, name, answers)?)?;

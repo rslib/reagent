@@ -836,7 +836,13 @@ pub(super) fn register(index: usize, manifest: &Manifest) -> Result<Vec<String>,
         let Some(session) = node.session.clone() else {
             return Ok::<Vec<String>, String>(Vec::new());
         };
-        let fs = access(&manifest.permissions.fs, &session, home.as_deref());
+        let config = super::config_dir();
+        let fs = access(
+            &manifest.permissions.fs,
+            &session,
+            home.as_deref(),
+            config.as_deref(),
+        );
         let env = match &manifest.permissions.env {
             Env::None => Vars::None,
             Env::All => Vars::All,
@@ -940,25 +946,31 @@ pub(super) fn test_home(home: Option<PathBuf>) {
 
 /// A plugin's `fs` permission, with every root resolved.
 #[cfg(feature = "node")]
-fn access(fs: &Fs, session: &Path, home: Option<&Path>) -> Access {
+fn access(fs: &Fs, session: &Path, home: Option<&Path>, config: Option<&Path>) -> Access {
     match fs {
         Fs::None => Access::None,
         Fs::ReadAll => Access::ReadAll,
         Fs::WriteAll => Access::WriteAll,
         Fs::Lists { read, write } => Access::Lists {
-            read: roots(read, session, home),
-            write: roots(write, session, home),
+            read: roots(read, session, home, config),
+            write: roots(write, session, home, config),
         },
     }
 }
 
 /// The resolved roots of one `fs` list.
 #[cfg(feature = "node")]
-fn roots(list: &[Root], session: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+fn roots(
+    list: &[Root],
+    session: &Path,
+    home: Option<&Path>,
+    config: Option<&Path>,
+) -> Vec<PathBuf> {
     list.iter()
         .filter_map(|root| match root {
             Root::Session(rest) => Some(settled(&session.join(rest))),
             Root::Home(rest) => home.map(|home| settled(&home.join(rest))),
+            Root::Config(rest) => config.map(|config| settled(&config.join(rest))),
             Root::Absolute(path) => Some(settled(path)),
         })
         .collect()
