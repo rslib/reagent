@@ -35,6 +35,11 @@ impl StreamParser {
         let Some(data) = data_of(line) else {
             return Ok(());
         };
+        // Some endpoints close the stream with the OpenAI sentinel after
+        // `response.completed`, which is what ends a reply.
+        if data == b"[DONE]" {
+            return Ok(());
+        }
         let data = match std::str::from_utf8(data) {
             Ok(data) => data,
             Err(error) => {
@@ -420,6 +425,53 @@ mod tests {
             StreamEvent::Stop(StopReason::EndTurn)
         );
         assert!(events.contains(&StreamEvent::ThinkingSignature("rs_01\u{1f}enc_abc".into())));
+    }
+
+    /// Meta's Responses stream sends a usage event of its own and then the
+    /// OpenAI sentinel, which is neither an event nor an error.
+    #[test]
+    fn parses_a_stream_that_closes_with_a_usage_event_and_the_done_sentinel() {
+        let (events, stop) = parse(concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"done\"}\n",
+            "\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":18,\"output_tokens\":7,\"output_tokens_details\":{\"reasoning_tokens\":2}}}}\n",
+            "\n",
+            "event: response.subscription_usage\n",
+            "data: {\"subscription\":{\"limit\":100,\"used\":1},\"type\":\"response.subscription_usage\"}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        ));
+        let (text, thinking, usage) = text_of(&events);
+        assert_eq!(text, "done");
+        assert_eq!(thinking, "");
+        assert_eq!(usage.input_tokens, 18);
+        assert_eq!(usage.output_tokens, 7);
+        assert_eq!(usage.reasoning_tokens, 2);
+        assert_eq!(
+            stop.expect("the sentinel is no error").unwrap(),
+            StreamEvent::Stop(StopReason::EndTurn)
+        );
+    }
+
+    /// The sentinel ends no reply on its own, so a stream that carries it and
+    /// no `response.completed` is as cut as one without it.
+    #[test]
+    fn a_sentinel_without_response_completed_is_a_cut_stream() {
+        let (events, stop) = {
+            let mut parser = StreamParser::new();
+            let mut events = Vec::new();
+            parser.push_line(b"data: [DONE]", &mut events).unwrap();
+            parser.push_line(b"", &mut events).unwrap();
+            let stop = parser.finish();
+            (events, stop)
+        };
+        assert!(events.is_empty(), "{events:?}");
+        assert!(
+            matches!(stop.unwrap_err(), Error::Transient(message) if message.contains("response.completed"))
+        );
     }
 
     #[test]
