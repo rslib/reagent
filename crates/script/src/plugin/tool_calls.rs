@@ -384,6 +384,99 @@ async fn plugin_session_tools_go_to_the_host() {
     assert_eq!(&*out.content, "s1", "the answer is the session id");
 }
 
+#[tokio::test]
+async fn plugin_session_permissions_that_are_wrong_reject() {
+    let root = temp_root();
+    plugin(
+        root.path(),
+        "hand",
+        sessions_manifest(),
+        &[(
+            "index.js",
+            r#"export default function (r) {
+  const probe = (permissions) => async () => {
+    try {
+      await r.sessions.start({ task: "x", permissions });
+      return "no rejection";
+    } catch (error) {
+      return String(error && error.message ? error.message : error);
+    }
+  };
+  r.registerTool({ name: "text", description: "probes", parameters: { type: "object" }, run: probe("allow") });
+  r.registerTool({ name: "key", description: "probes", parameters: { type: "object" }, run: probe({ alow: [] }) });
+  r.registerTool({ name: "rule", description: "probes", parameters: { type: "object" }, run: probe({ allow: ["Bash(echo"] }) });
+  r.registerTool({ name: "default", description: "probes", parameters: { type: "object" }, run: probe({ default: "maybe" }) });
+}"#,
+        )],
+    )
+    .await;
+    let (talk, _asks) = tokio::sync::mpsc::unbounded_channel();
+    let (plugins, notes) = Plugins::load_with_sessions(root.path(), &state(), None, talk).await;
+    let plugins = plugins.unwrap_or_else(|| panic!("no plugin loaded: {notes:?}"));
+    for (name, words) in [
+        ("text", "permissions must be an object"),
+        ("key", "alow"),
+        ("rule", "Bash(echo"),
+        ("default", "maybe"),
+    ] {
+        let out = tokio::time::timeout(SHORT, run(&plugins, name, "{}"))
+            .await
+            .expect("the refusal answered at once");
+        assert!(out.content.contains(words), "{name}: {}", out.content);
+    }
+}
+
+#[tokio::test]
+async fn plugin_session_permissions_go_to_the_host() {
+    let root = temp_root();
+    plugin(
+        root.path(),
+        "hand",
+        sessions_manifest(),
+        &[(
+            "index.js",
+            r#"export default function (r) {
+  r.registerTool({
+    name: "hand",
+    description: "hands a task to a session",
+    parameters: { type: "object" },
+    run: () => r.sessions.start({ task: "x", permissions: { allow: ["Bash(echo:*)"], deny: ["Edit(~/.ssh/**)"], default: "deny" } }),
+  });
+}"#,
+        )],
+    )
+    .await;
+    let (talk, mut asks) = tokio::sync::mpsc::unbounded_channel();
+    let (plugins, notes) = Plugins::load_with_sessions(root.path(), &state(), None, talk).await;
+    let plugins = plugins.unwrap_or_else(|| panic!("no plugin loaded: {notes:?}"));
+    let call = run(&plugins, "hand", "{}");
+    let answer = async {
+        let ask = tokio::time::timeout(SHORT, asks.recv())
+            .await
+            .unwrap_or_else(|_| panic!("the start was refused: {:?}", plugins.take_notes()))
+            .expect("no ask reached the host");
+        match ask.op {
+            SessionOp::Start { permissions, .. } => {
+                let permissions = permissions.expect("the permissions");
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&permissions).expect("JSON permissions");
+                assert_eq!(
+                    parsed,
+                    serde_json::json!({
+                        "allow": ["Bash(echo:*)"],
+                        "deny": ["Edit(~/.ssh/**)"],
+                        "default": "deny"
+                    })
+                );
+            }
+            other => panic!("not a start: {other:?}"),
+        }
+        let _ = ask.reply.send(SessionReply::Started("s1".into()));
+    };
+    let (out, ()) = tokio::join!(call, answer);
+    assert_eq!(&*out.content, "s1", "the answer is the session id");
+}
+
 /// The `onCancel` of a call has its own short-job budget: the tool's own
 /// deadline, which may be near, does not cut it off, sync or async.
 #[tokio::test]

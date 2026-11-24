@@ -653,10 +653,18 @@ pub fn ui_setting(cwd: &Path, profile: Option<&str>) -> Result<Option<reagent_co
     reagent_config::merge_all(&layers).ui()
 }
 
+/// The variable that carries the permission rules a plugin gave a session to
+/// its worker, as the JSON of a `[permissions]` table.
+pub(crate) const SESSION_PERMISSIONS: &str = "REAGENT_SESSION_PERMISSIONS";
+
 /// Loads the config files for `cwd` and the profile `profile`, checks their
 /// lists, merges them, parses their permission rules and reads their servers.
 fn load_settings(cwd: &Path, profile: Option<&str>) -> Result<Loaded, String> {
-    let layers = reagent_config::load_for(cwd, profile)?;
+    let mut layers = reagent_config::load_for(cwd, profile)?;
+    // A worker a plugin session started may carry rules of that session.
+    if let Ok(text) = std::env::var(SESSION_PERMISSIONS) {
+        layers.session = Some(reagent_config::session_layer(SESSION_PERMISSIONS, &text)?);
+    }
     let servers = reagent_config::load_mcp_for(profile)?;
     let (settings, rules) = settings_from(layers, cwd, &servers.servers)?;
     Ok((settings, rules, servers))
@@ -1979,6 +1987,7 @@ mod tests {
             profile,
             repo,
             saved: None,
+            session: None,
         })
     }
 
@@ -2420,6 +2429,7 @@ mod tests {
             profile: None,
             repo,
             saved: None,
+            session: None,
         };
         settings_from(layers, Path::new("/repo"), servers)
             .expect("settings")
@@ -3023,6 +3033,7 @@ mod tests {
             profile: Some(profile),
             repo: None,
             saved: None,
+            session: None,
         };
         let (settings, _) = settings_from(layers, dir.path(), &BTreeMap::new()).expect("settings");
         let args = run_with(&["-p", "task"], settings.clone());

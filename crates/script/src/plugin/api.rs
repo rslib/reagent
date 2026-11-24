@@ -745,6 +745,14 @@ fn sessions<'js>(ctx: &Ctx<'js>, plugin: &str, host: &Host) -> rquickjs::Result<
                 },
                 Err(_) => return Ok(call.refuse(&ctx, "tools must be a non-empty string")),
             };
+            let permissions = match spec.get::<_, Option<Value>>("permissions") {
+                Ok(None) => None,
+                Ok(Some(value)) => match permissions_of(&ctx, value) {
+                    Ok(text) => Some(text),
+                    Err(reason) => return Ok(call.refuse(&ctx, &reason)),
+                },
+                Err(_) => return Ok(call.refuse(&ctx, "permissions must be an object")),
+            };
             Ok(ask(
                 &ctx,
                 talk.as_ref(),
@@ -757,6 +765,7 @@ fn sessions<'js>(ctx: &Ctx<'js>, plugin: &str, host: &Host) -> rquickjs::Result<
                     profile,
                     provider,
                     tools,
+                    permissions,
                 },
                 call,
             ))
@@ -1288,6 +1297,28 @@ fn whole<'js>(ctx: &Ctx<'js>, object: &Object<'js>, name: &str) -> Option<u64> {
 fn number_value<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<String> {
     let to_text: Function = ctx.globals().get("String").ok()?;
     to_text.call::<_, String>((value.clone(),)).ok()
+}
+
+/// The JSON text of the `permissions` of a session start, checked the way the
+/// worker reads it, or the reason it is wrong.
+fn permissions_of<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String, String> {
+    const WRONG: &str = "permissions must be an object";
+    if !value.is_object() || value.is_array() || value.is_function() {
+        return Err(WRONG.to_string());
+    }
+    let text = json_of(ctx, value)
+        .map(|json| json.to_string())
+        .ok_or_else(|| WRONG.to_string())?;
+    let layer = reagent_config::session_layer("session", &text)?;
+    // The worker reads the rules with the same HOME, so a `~/` rule checks here
+    // as it will there.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    reagent_config::permissions::Rules::from_layers(
+        &[layer],
+        std::path::Path::new("/"),
+        home.as_deref(),
+    )?;
+    Ok(text)
 }
 
 /// The JSON value of a JS value, as `JSON.stringify` writes it.

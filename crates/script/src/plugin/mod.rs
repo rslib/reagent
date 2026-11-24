@@ -173,6 +173,9 @@ pub enum SessionOp {
         /// The tools its worker may use, as `--tools` names them, which are
         /// the tools of the run when it is `None`.
         tools: Option<String>,
+        /// The permission rules it adds to the rules of the run, as the JSON
+        /// of a `[permissions]` table.
+        permissions: Option<String>,
     },
     /// Queue `text` as the next message of the session.
     Send {

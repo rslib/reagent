@@ -479,17 +479,26 @@ pub struct Layers {
     pub repo: Option<Layer>,
     /// The allow rules saved for this project; see [`saved`].
     pub saved: Option<Layer>,
+    /// The permission rules a plugin gave the session of this run; see
+    /// [`session_layer`].
+    pub session: Option<Layer>,
 }
 
 impl Layers {
     /// The layers in precedence order: the global file, the profile, the repo
-    /// file, then the saved rules of the project.
+    /// file, the rules of the session, then the saved rules of the project.
     pub fn ordered(&self) -> Vec<Layer> {
-        [&self.global, &self.profile, &self.repo, &self.saved]
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect()
+        [
+            &self.global,
+            &self.profile,
+            &self.repo,
+            &self.session,
+            &self.saved,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect()
     }
 }
 
@@ -664,6 +673,22 @@ fn load_for_state(
         profile: profile.map(load_profile).transpose()?,
         repo: load_file(repo.as_deref(), true)?,
         saved,
+        session: None,
+    })
+}
+
+/// The layer of the permission rules a plugin gave a session, from `text`,
+/// the JSON of a `[permissions]` table. `name` is the file name its rules
+/// report.
+pub fn session_layer(name: &str, text: &str) -> Result<Layer, String> {
+    let permissions: permissions::Lists =
+        serde_json::from_str(text).map_err(|error| format!("{name}: permissions: {error}"))?;
+    Ok(Layer {
+        path: PathBuf::from(name),
+        settings: Settings {
+            permissions,
+            ..Settings::default()
+        },
     })
 }
 
@@ -921,6 +946,7 @@ mod tests {
             profile: None,
             repo: load_file(repo, true).expect("loads"),
             saved: None,
+            session: None,
         })
     }
 
@@ -988,6 +1014,7 @@ mod tests {
             profile: load_file(Some(&profile), false).expect("loads"),
             repo: None,
             saved: None,
+            session: None,
         });
         assert_eq!(merged.sandbox.mode.as_deref(), Some("on"));
         assert_eq!(merged.sandbox.write, vec!["~/.cache"]);
@@ -1003,6 +1030,7 @@ mod tests {
             profile: load_file(Some(&profile), false).expect("loads"),
             repo: None,
             saved: None,
+            session: None,
         });
         assert_eq!(merged.gateway.deadline(), Ok(None));
         let over = write(dir.path(), "o.toml", "[gateway]\ndeadline = \"2h\"\n");
@@ -1011,6 +1039,7 @@ mod tests {
             profile: load_file(Some(&over), false).expect("loads"),
             repo: None,
             saved: None,
+            session: None,
         });
         assert_eq!(
             merged.gateway.deadline(),
@@ -1306,6 +1335,7 @@ mod tests {
             profile: load_file(Some(&profile), false).expect("loads"),
             repo: None,
             saved: None,
+            session: None,
         });
         assert_eq!(merged.session.keep_days(), 7);
         assert_eq!(merged.session.max_mb(), 0, "0 turns the cap off");
@@ -1519,6 +1549,7 @@ mod tests {
             profile: load_file(Some(&profile), false).expect("loads"),
             repo: None,
             saved: None,
+            session: None,
         });
         assert_eq!(merged.sandbox.network, Some(Network::Open(true)));
     }
@@ -1687,6 +1718,7 @@ mod tests {
                 .flatten(),
             repo: load_file(repo, true).expect("loads"),
             saved: None,
+            session: None,
         };
         merge_all(&layers)
     }

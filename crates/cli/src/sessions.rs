@@ -216,6 +216,8 @@ struct Start {
     provider: Option<String>,
     /// The tools its worker may use, or `None` for the tools of the run.
     tools: Option<String>,
+    /// The permission rules it adds to the run's, as JSON, or `None`.
+    permissions: Option<String>,
 }
 
 /// The sessions of one run, on the run's runtime.
@@ -381,6 +383,7 @@ impl Host {
                 profile,
                 provider,
                 tools,
+                permissions,
             } => {
                 let it = Start {
                     task,
@@ -389,6 +392,7 @@ impl Host {
                     profile,
                     provider,
                     tools,
+                    permissions,
                 };
                 self.start(plugin, it, reply);
             }
@@ -616,7 +620,13 @@ async fn launch(
     let flags = worker_flags(&worker.flags, &cwd, it);
     // A worker a session starts is one session deeper than this run, and a run
     // that is that deep starts none of its own.
-    let env = [(DEPTH.to_string(), (depth() + 1).to_string())];
+    let mut env = vec![(DEPTH.to_string(), (depth() + 1).to_string())];
+    if let Some(permissions) = &it.permissions {
+        env.push((
+            crate::args::SESSION_PERMISSIONS.to_string(),
+            permissions.clone(),
+        ));
+    }
     let log = crate::tui::log_path().await;
     let entry =
         crate::tui::spawn_worker(&worker.program, state, flags, log.as_deref(), &env).await?;
@@ -864,6 +874,7 @@ mod tests {
             profile: Some("dev".into()),
             provider: Some("fake:y.json".into()),
             tools: None,
+            permissions: None,
         };
         let flags = worker_flags(
             &[
@@ -909,6 +920,7 @@ mod tests {
             profile: None,
             provider: None,
             tools: Some("read,grep".into()),
+            permissions: None,
         };
         let flags = worker_flags(
             &[
@@ -1077,6 +1089,7 @@ mod tests {
                 profile: None,
                 provider: None,
                 tools: None,
+                permissions: None,
             },
             reply,
         })

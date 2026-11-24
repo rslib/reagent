@@ -45,12 +45,21 @@ A call of a session that belongs to another plugin rejects, so one plugin never 
 | `model` | string | the model it starts on |
 | `profile` | string | the config profile it reads |
 | `tools` | string | the tools it may use, such as `"read,find,grep"` |
+| `permissions` | object | permission rules it adds to the rules of the run, with the keys of a `[permissions]` table: `allow`, `ask`, `deny` and `default` |
 
 Only `task` is required.
 A `provider` of `fake:replies.json` starts the session on that scripted provider, which is how a test keeps the session off the provider of the run: a session that reads the same scripted replies as the run it starts from would call the tool that started it again, for ever.
 
 A `tools` key replaces the whole `--tools` list the session inherits, so a session started with `tools: "read,grep"` has those two tools and no other one.
 A `tools` of `null` or `undefined` is the same as no `tools`, and any other value that is not a non-empty string rejects with `tools must be a non-empty string`.
+
+A `permissions` object is one more layer of rules, after the config files of the run and before its saved approvals.
+Its rules use the syntax of `[permissions]` in `config.toml`, such as `Bash(cargo test:*)`.
+A deny rule wins over an ask rule, and an ask rule wins over an allow rule, whatever layer each comes from, so its `allow` cannot pass a rule of the run that asks or denies.
+Its `default` replaces the default of the run.
+An approval saved for the project still allows its call in the session, as it does in the run, and only a deny rule stops that call.
+A session has no person to ask, so a call that its rules send to a person is refused.
+A key that is not one of the four, a rule that does not parse, or a `default` that is not `allow`, `ask` or `deny` rejects the start with the reason.
 
 A plugin may have 8 sessions open at once, and a start whose worker is still coming takes a place of its own, so nine starts at once still leave the ninth out.
 A ninth `start` rejects with `plugin <name> has 8 sessions open, the limit`, and a session whose worker stopped frees its place and leaves `list`.
