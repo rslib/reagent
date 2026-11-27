@@ -1082,7 +1082,9 @@ pub async fn run(mut args: Args) -> ExitCode {
             Err(message) => {
                 eprintln!("reagent: {message}");
                 if let Some(jobs) = &jobs {
-                    jobs.stop_all().await;
+                    for id in jobs.stop_all().await {
+                        eprintln!("reagent: job {id} was stopped at run end");
+                    }
                 }
                 stop_servers(servers).await;
                 return ExitCode::from(1);
