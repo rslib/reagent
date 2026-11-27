@@ -2564,19 +2564,9 @@ fn launcher(
         helper.push("--shell".into());
         helper.push(shell.to_string_lossy().into_owned());
     }
-    let folders = [cwd.to_path_buf(), std::env::temp_dir()];
-    for dir in folders.iter().chain(&args.write) {
-        match canonical(dir).filter(|dir| dir.is_dir()) {
-            Some(dir) => {
-                helper.push("--write-resolved".into());
-                helper.push(dir.to_string_lossy().into_owned());
-            }
-            None => {
-                helper.push("--write".into());
-                helper.push(dir.to_string_lossy().into_owned());
-            }
-        }
-    }
+    let mut folders = vec![cwd.to_path_buf(), std::env::temp_dir()];
+    folders.extend(args.write.iter().cloned());
+    helper.extend(write_args(&folders));
     if args.network {
         helper.push("--network".into());
     } else if let Some(port) = proxy {
@@ -2679,6 +2669,46 @@ fn executable(path: &std::path::Path) -> bool {
 }
 
 /// `path` as the file system resolves it, or none when it is not there.
+/// The helper's write flags for `dirs`: each folder that exists, canonical,
+/// and each missing one as given. A folder inside another one is left out, as
+/// the outer one covers it: the sandbox opens each folder by its path at each
+/// start, so a command could swap an inner one for a link to anywhere.
+fn write_args(dirs: &[std::path::PathBuf]) -> Vec<String> {
+    let mut resolved: Vec<std::path::PathBuf> = Vec::new();
+    for dir in dirs {
+        if let Some(dir) = canonical(dir).filter(|dir| dir.is_dir())
+            && !resolved.contains(&dir)
+        {
+            resolved.push(dir);
+        }
+    }
+    let inside = |path: &std::path::Path| {
+        resolved
+            .iter()
+            .any(|outer| outer.as_path() != path && path.starts_with(outer))
+    };
+    let mut flags = Vec::new();
+    for dir in &resolved {
+        if !inside(dir) {
+            flags.push("--write-resolved".to_string());
+            flags.push(dir.to_string_lossy().into_owned());
+        }
+    }
+    for dir in dirs {
+        if canonical(dir).is_some_and(|dir| dir.is_dir()) {
+            continue;
+        }
+        // A folder made later inside a write folder is covered by it.
+        let nearest = dir.ancestors().skip(1).find_map(canonical);
+        if nearest.is_some_and(|parent| resolved.iter().any(|outer| parent.starts_with(outer))) {
+            continue;
+        }
+        flags.push("--write".to_string());
+        flags.push(dir.to_string_lossy().into_owned());
+    }
+    flags
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "once per run, before the tools start"
@@ -3044,6 +3074,41 @@ mod tests {
         assert_eq!(
             crate::snapshot::first_message("task".into(), block),
             format!("task\n\n{block}")
+        );
+    }
+
+    /// A write folder inside another one, made or not, gets no flag of its
+    /// own, so a command cannot swap it for a link out of the sandbox.
+    #[tokio::test]
+    async fn sandbox_write_folders_inside_others_are_left_out() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = canonical(tmp.path()).expect("canonical");
+        let outer = root.join("outer");
+        let inner = outer.join("inner");
+        let apart = root.join("apart");
+        tokio::fs::create_dir_all(&inner).await.expect("make inner");
+        tokio::fs::create_dir_all(&apart).await.expect("make apart");
+        let later = outer.join("later");
+        let missing_apart = root.join("nowhere/deep");
+        let flags = write_args(&[
+            inner.clone(),
+            outer.clone(),
+            apart.clone(),
+            outer.clone(),
+            later,
+            missing_apart.clone(),
+        ]);
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        assert_eq!(
+            flags,
+            vec![
+                "--write-resolved".to_string(),
+                text(&outer),
+                "--write-resolved".to_string(),
+                text(&apart),
+                "--write".to_string(),
+                text(&missing_apart),
+            ]
         );
     }
 
