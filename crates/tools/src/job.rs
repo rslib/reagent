@@ -303,8 +303,9 @@ impl State {
             Some(at) => at + 1,
             None => {
                 // The ring lost the start of this line: a NUL stands for the
-                // lost part, so `^` cannot match inside the line and the
-                // rest of the pattern still can.
+                // lost part, so a `^` followed by a literal cannot match inside
+                // the line and the rest of the pattern still can. A pattern
+                // that may match the NUL (`^.`, `\b`) can still match here.
                 if self.front_cut {
                     self.carry.push(0);
                 }
