@@ -210,6 +210,9 @@ impl Bash {
                 "the sandbox could not start ({reason}); the command did not run"
             )),
             Fallback::Auto => {
+                if cancel.is_cancelled() {
+                    return ToolOutput::error("cancelled; the command did not run");
+                }
                 if !self.disabled.swap(true, Ordering::Relaxed) {
                     eprintln!(
                         "reagent: the sandbox is not available here ({reason}); bash commands run without it"
@@ -517,6 +520,11 @@ async fn handed_over(
                 // Reaped, so its group id may be taken again.
                 group.disarm();
                 let reason = unavailable(status, &String::from_utf8_lossy(&seen));
+                // A cancel at the same poll as the exit wins, so a stopped call
+                // never goes on to run the command outside the sandbox.
+                if reason.is_some() && cancel.is_cancelled() {
+                    return Handover::Cancelled;
+                }
                 return match reason {
                     Some(reason) => Handover::Unavailable(reason),
                     None => Handover::Started(seen),
@@ -1813,6 +1821,38 @@ mod tests {
             !bash.disabled.load(Ordering::Relaxed),
             "a contained run never falls back"
         );
+    }
+
+    /// A launcher that reports an unavailable sandbox at the same poll as a
+    /// cancel gives a cancelled handover, never the fallback outside it. The
+    /// exit and the cancel are both ready, so each round is a coin flip
+    /// without the check.
+    #[tokio::test]
+    async fn a_cancel_with_an_unavailable_exit_is_a_cancelled_handover() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        for _ in 0..40 {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(format!(
+                    "printf '{UNAVAILABLE}none\\n' >&2; exit {UNAVAILABLE_CODE}"
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            process_group::new_session(&mut command);
+            let mut child = command.spawn().expect("spawn");
+            let group = GroupGuard::new(child.id().expect("pid") as i32);
+            // Written and exited, not yet reaped.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let handover = handed_over(&mut child, &group, HANDOVER_WAIT, &cancel).await;
+            assert!(
+                matches!(handover, Handover::Cancelled),
+                "a cancelled call took the fallback"
+            );
+        }
     }
 
     #[tokio::test]
