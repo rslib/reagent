@@ -2155,6 +2155,26 @@ mod tests {
         assert!(head.contains(CLEAR_THINKING_OFF), "{head}");
     }
 
+    /// The ids the probe used: the prefix a user writes for the synthetic host
+    /// gates GLM-4.7-Flash and leaves GLM-5.3-Flash alone.
+    #[test]
+    fn preserved_thinking_gates_the_synthetic_glm_ids() {
+        let compat = Compat {
+            preserve_thinking: PreservedThinking::ChatTemplateKwargs,
+            preserve_thinking_models: Models::Prefix("hf:zai-org/GLM-4"),
+            ..Compat::DEFAULT
+        };
+        let old = head_with("hf:zai-org/GLM-4.7-Flash", Some("high"), compat);
+        assert!(old.contains(CLEAR_THINKING_OFF), "{old}");
+        let new = head_with("hf:zai-org/GLM-5.3-Flash", Some("high"), compat);
+        assert!(!new.contains("clear_thinking"), "{new}");
+        let lower = head_with("hf:zai-org/glm-4.7-flash", Some("high"), compat);
+        assert!(
+            !lower.contains("clear_thinking"),
+            "the prefix is case-sensitive: {lower}"
+        );
+    }
+
     #[test]
     fn preserved_thinking_is_absent_for_a_model_that_does_not_match() {
         for mode in [
