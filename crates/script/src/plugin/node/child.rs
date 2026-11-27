@@ -211,12 +211,21 @@ fn folders(policy: &Policy) -> Vec<PathBuf> {
         }
         Access::None | Access::ReadAll => {}
     }
-    if let Some(temp) = canonical(&std::env::temp_dir())
-        && !out.contains(&temp)
+    if let Some(temp) = temp_folder()
+        && !out.contains(temp)
     {
-        out.push(temp);
+        out.push(temp.clone());
     }
     out
+}
+
+/// The temporary folder, resolved once per process: a link put in its place
+/// later resolves to nothing new here, and the sandbox helper refuses the old
+/// path once it is a link.
+fn temp_folder() -> Option<&'static PathBuf> {
+    static TEMP: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    TEMP.get_or_init(|| canonical(&std::env::temp_dir()))
+        .as_ref()
 }
 
 /// The host functions the wrapper calls. A plugin has no name for this module,

@@ -2697,21 +2697,15 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
         }
         given.push(dir);
     }
-    // The folders there now, for the planted link test.
-    let made: Vec<std::path::PathBuf> = given
+    // The folders a command may write in, for the planted link test.
+    let mut made: Vec<std::path::PathBuf> = given
         .iter()
         .filter_map(|dir| canonical(dir).filter(|dir| dir.is_dir()))
         .collect();
-    let planted = |dir: &std::path::Path| {
-        dir.ancestors().any(|step| {
-            is_link(step)
-                && step.parent().and_then(canonical).is_some_and(|parent| {
-                    let target = canonical(step);
-                    made.iter()
-                        .any(|outer| Some(outer) != target.as_ref() && parent.starts_with(outer))
-                })
-        })
-    };
+    if cfg!(target_os = "linux") {
+        made.push("/dev".into());
+    }
+    let planted = |dir: &std::path::Path| through_a_planted_link(dir, &made);
     // (path, whether it exists now)
     let mut real: Vec<(std::path::PathBuf, bool)> = Vec::new();
     for dir in &given {
@@ -2737,10 +2731,10 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
             real.push(path);
         }
     }
-    // `/dev` is writable in every sandbox, so a folder in it is covered too.
+    // Landlock makes `/dev` writable, so on Linux a folder in it is covered.
     let dev = std::path::Path::new("/dev");
     let inside = |path: &std::path::Path| {
-        path.starts_with(dev)
+        (cfg!(target_os = "linux") && path.starts_with(dev))
             || real
                 .iter()
                 .any(|(outer, _)| outer.as_path() != path && path.starts_with(outer))
@@ -2761,6 +2755,55 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
         flags.push(path.to_string_lossy().into_owned());
     }
     flags
+}
+
+/// Whether resolving `dir` goes through a link that sits in one of `writable`,
+/// where a command may have planted it, at any hop of the way. A loop or a
+/// link that cannot be read counts as one.
+fn through_a_planted_link(dir: &std::path::Path, writable: &[std::path::PathBuf]) -> bool {
+    let mut todo: std::collections::VecDeque<std::ffi::OsString> = dir
+        .components()
+        .map(|part| part.as_os_str().to_owned())
+        .collect();
+    let mut at = std::path::PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(part) = todo.pop_front() {
+        if part == "/" {
+            at = std::path::PathBuf::from("/");
+            continue;
+        }
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&part);
+        if !is_link(&next) {
+            at = next;
+            continue;
+        }
+        hops += 1;
+        if hops > 40 || writable.iter().any(|outer| at.starts_with(outer)) {
+            return true;
+        }
+        let Some(target) = read_link(&next) else {
+            return true;
+        };
+        if target.is_absolute() {
+            at = std::path::PathBuf::from("/");
+        }
+        for step in target.components().rev() {
+            todo.push_front(step.as_os_str().to_owned());
+        }
+    }
+    false
+}
+
+/// Where the link at `path` leads, as written in it.
+fn read_link(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_link(path).ok()
 }
 
 /// The path a missing folder `dir` gets once it is made: the canonical path of
@@ -3289,13 +3332,45 @@ mod tests {
             ],
         );
         let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let mut want = vec![
+            "--write-resolved".to_string(),
+            text(&work),
+            "--write".to_string(),
+            text(&root.join("fresh/a")),
+        ];
+        // Only Landlock makes all of `/dev` writable.
+        if !cfg!(target_os = "linux") {
+            want.extend(["--write".to_string(), "/dev/shm/x".to_string()]);
+        }
+        assert_eq!(flags, want);
+    }
+
+    /// A link that leads to another link planted in a write folder is caught
+    /// at the second hop.
+    #[tokio::test]
+    async fn sandbox_write_folders_through_a_chain_of_links_are_left_out() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = canonical(tmp.path()).expect("canonical");
+        let work = root.join("work");
+        let home = root.join("home");
+        let ext = root.join("ext");
+        for dir in [&work, &home, &ext] {
+            tokio::fs::create_dir_all(dir).await.expect("make folder");
+        }
+        // Set up by the user outside every write folder: ext/cache -> work/c.
+        tokio::fs::symlink(work.join("c"), ext.join("cache"))
+            .await
+            .expect("user link");
+        // Planted by a command: work/c -> home.
+        tokio::fs::symlink(&home, work.join("c"))
+            .await
+            .expect("plant");
+        let flags = write_args(&work, &[work.clone(), ext.join("cache")]);
         assert_eq!(
             flags,
             vec![
                 "--write-resolved".to_string(),
-                text(&work),
-                "--write".to_string(),
-                text(&root.join("fresh/a")),
+                work.to_string_lossy().into_owned()
             ]
         );
     }

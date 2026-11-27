@@ -136,8 +136,8 @@ mod seatbelt {
 #[cfg(target_os = "linux")]
 pub fn restrict(net: Net<'_>, write: &[PathBuf]) -> Result<(), String> {
     use landlock::{
-        ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
-        path_beneath_rules,
+        ABI, Access, AccessFs, AccessNet, PathBeneath, Ruleset, RulesetAttr, RulesetCreatedAttr,
+        RulesetStatus, path_beneath_rules,
     };
 
     let network = matches!(net, Net::All | Net::Proxy { .. });
@@ -151,18 +151,24 @@ pub fn restrict(net: Net<'_>, write: &[PathBuf]) -> Result<(), String> {
             .handle_access(AccessNet::from_all(abi))
             .map_err(fail)?;
     }
-    let status = ruleset
+    let mut created = ruleset
         .create()
         .map_err(fail)?
         .add_rules(path_beneath_rules(["/"], AccessFs::from_read(abi)))
         .map_err(fail)?
         // Terminals and /dev/null need write and ioctl.
         .add_rules(path_beneath_rules(["/dev"], AccessFs::from_all(abi)))
-        .map_err(fail)?
-        .add_rules(path_beneath_rules(write, AccessFs::from_all(abi)))
-        .map_err(fail)?
-        .restrict_self()
         .map_err(fail)?;
+    for dir in write {
+        // The rule takes the folder opened here, checked to be `dir` itself,
+        // so a link swapped in between a check and the open grants nothing.
+        if let Some(folder) = open_folder(dir) {
+            created = created
+                .add_rule(PathBeneath::new(folder, AccessFs::from_all(abi)))
+                .map_err(fail)?;
+        }
+    }
+    let status = created.restrict_self().map_err(fail)?;
     if status.ruleset == RulesetStatus::NotEnforced {
         return Err("this kernel has no Landlock".into());
     }
@@ -170,6 +176,26 @@ pub fn restrict(net: Net<'_>, write: &[PathBuf]) -> Result<(), String> {
         seccomp::deny_ip_sockets()?;
     }
     Ok(())
+}
+
+/// `dir` opened as a folder handle, when the folder it reaches is `dir` itself:
+/// the last part is not followed when it is a link, and a link on the way
+/// shows as another path in `/proc/self/fd`.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the helper runs before any runtime starts"
+)]
+fn open_folder(dir: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .ok()?;
+    let reached = std::fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd())).ok()?;
+    (reached == dir).then_some(folder)
 }
 
 /// Refuses a new session or process group inside a sandbox, so a child cannot
