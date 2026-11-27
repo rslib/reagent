@@ -474,6 +474,9 @@ async fn handed_over(
     let deadline = Instant::now() + wait;
     loop {
         let read = tokio::select! {
+            // The read first: a start line and the deadline at one poll is a
+            // start.
+            biased;
             read = stderr.read(&mut buf[..HANDOVER_BYTES - seen.len()]) => read,
             () = tokio::time::sleep_until(deadline) => return Handover::Late(wait.as_millis()),
             () = cancel.cancelled() => return Handover::Cancelled,
@@ -1918,6 +1921,53 @@ mod tests {
             output.content
         );
         assert!(!bash.disabled.load(Ordering::Relaxed));
+    }
+
+    /// A launcher that writes exactly the handover's cap of unavailable text
+    /// and exits like a helper that could not start is not taken at its word.
+    #[tokio::test]
+    async fn an_unavailable_text_at_the_cap_is_not_taken_as_a_failed_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fill = HANDOVER_BYTES - UNAVAILABLE.len();
+        let script = format!(
+            "printf '{UNAVAILABLE}' >&2\nhead -c {fill} /dev/zero | tr '\\0' r >&2\nexit 125"
+        );
+        let bash = tool(&tmp).with_launcher(fake_launcher(&tmp, &script, Fallback::Auto).await);
+        let output = bash
+            .run(r#"{"command":"echo hi"}"#, &CancellationToken::new())
+            .await;
+        assert!(
+            output.content.ends_with("exit code: 125"),
+            "{}",
+            output.content
+        );
+        assert!(!bash.disabled.load(Ordering::Relaxed));
+    }
+
+    /// A launcher that closes its stderr and hangs holds the call no longer
+    /// than the call's time.
+    #[tokio::test]
+    async fn a_launcher_that_closes_stderr_keeps_the_call_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bash = tool(&tmp)
+            .with_launcher(fake_launcher(&tmp, "exec 2>&-\nsleep 30", Fallback::Auto).await);
+        let begun = tokio::time::Instant::now();
+        let output = bash
+            .run(
+                r#"{"command":"echo hi","timeout_ms":100}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            begun.elapsed() < Duration::from_millis(250),
+            "took {:?}: {}",
+            begun.elapsed(),
+            output.content
+        );
+        assert_eq!(
+            output.content.as_ref(),
+            "the sandbox did not start the command within 100 ms; it was killed"
+        );
     }
 
     /// A cancel while the launcher starts gives the same object as a cancel
