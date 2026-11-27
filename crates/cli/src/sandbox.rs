@@ -8,6 +8,8 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use reagent_tools::bash::STARTED;
+
 /// The exit code that tells the bash tool the sandbox could not start.
 const UNAVAILABLE: u8 = 125;
 
@@ -69,6 +71,10 @@ pub struct Policy {
     /// Whether the program may not leave the process group the helper put it
     /// in: `setsid` and `setpgid` answer `EPERM` where that can be refused.
     pub keep_group: bool,
+    /// Whether the helper writes [`STARTED`] to stderr just before it runs
+    /// the program, so the caller can tell a program that exits like a
+    /// helper that could not start from one.
+    pub say_started: bool,
     /// Folders the program may write, besides what it can read, as the caller
     /// named them: they are resolved per run below.
     pub write: Vec<PathBuf>,
@@ -150,7 +156,7 @@ fn fence(policy: &Policy) -> reagent_sandbox::Net<'_> {
 
 /// Parses the helper arguments after `--sandbox-exec`:
 /// `[--network] [--net-proxy ADDR] [--net-proxy-unix PATH] [--net-local PORT]...
-/// [--keep-group] [--shell PATH] [--write DIR]...
+/// [--keep-group] [--say-started] [--shell PATH] [--write DIR]...
 /// [--write-resolved DIR]... [--env-clear] [--env NAME=VALUE]...
 /// -- PROGRAM ARGS...`.
 pub fn parse_policy(args: impl IntoIterator<Item = OsString>) -> Result<Policy, String> {
@@ -160,6 +166,7 @@ pub fn parse_policy(args: impl IntoIterator<Item = OsString>) -> Result<Policy, 
     let mut net_proxy_unix = None;
     let mut net_local = Vec::new();
     let mut keep_group = false;
+    let mut say_started = false;
     let mut write = Vec::new();
     let mut resolved_write = Vec::new();
     let mut shell = None;
@@ -176,6 +183,7 @@ pub fn parse_policy(args: impl IntoIterator<Item = OsString>) -> Result<Policy, 
                 net_proxy_unix,
                 net_local,
                 keep_group,
+                say_started,
                 write,
                 resolved_write,
                 shell,
@@ -216,6 +224,8 @@ pub fn parse_policy(args: impl IntoIterator<Item = OsString>) -> Result<Policy, 
             net_local.push(port);
         } else if arg == "--keep-group" {
             keep_group = true;
+        } else if arg == "--say-started" {
+            say_started = true;
         } else if arg == "--env-clear" {
             clear_env = true;
         } else if arg == "--env" {
@@ -351,6 +361,12 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, String> {
         command.env_remove("NO_PROXY");
         command.env_remove("no_proxy");
     }
+    // The sandbox is on, so the program runs next: what it writes after this
+    // line can never pass for the helper's own word.
+    if policy.say_started {
+        use std::io::Write as _;
+        let _ = std::io::stderr().write_all(STARTED.as_bytes());
+    }
     // `exec` keeps the pid and passes a signal on to the caller as a signal,
     // so nothing waits for a child and no 128 + signal mapping is needed.
     let error = command.exec();
@@ -403,6 +419,7 @@ mod tests {
                 net_proxy_unix: None,
                 net_local: Vec::new(),
                 keep_group: false,
+                say_started: false,
                 write: vec!["/a".into(), "/b".into()],
                 resolved_write: Vec::new(),
                 shell: None,
@@ -464,6 +481,16 @@ mod tests {
             );
         }
         assert!(parse(&["--env", "PATH=/bin", "--", "sh"]).is_ok());
+    }
+
+    #[test]
+    fn sandbox_policy_say_started() {
+        assert!(
+            parse(&["--say-started", "--", "sh"])
+                .expect("parses")
+                .say_started
+        );
+        assert!(!parse(&["--", "sh"]).expect("parses").say_started);
     }
 
     #[test]

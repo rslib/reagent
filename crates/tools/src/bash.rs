@@ -256,20 +256,22 @@ impl Bash {
                 .start_job(jobs, launcher, &args.command, timeout_ms, cancel)
                 .await;
         }
-        // Through a launcher, only a shell that wrote the start line ran: the
-        // helper's word that it could not start is taken from no other place,
-        // so a command cannot write it and turn the sandbox off.
-        let command = match launcher {
-            Some(_) => Cow::Owned(format!("{STARTED_PRELUDE}{}", args.command)),
-            None => Cow::Borrowed(args.command.as_ref()),
-        };
-        let (mut child, _, group) = match self.start(launcher, &command) {
+        let (mut child, _, group) = match self.start(launcher, &args.command) {
             Ok(started) => started,
             Err(output) => return Ran::plain(output),
         };
         let mut collect = Collect::default();
+        let mut timeout_ms = timeout_ms;
+        // Through a launcher, the helper's word that it could not start counts
+        // only before it writes [`STARTED`], so a command cannot write it and
+        // turn the sandbox off.
         if launcher.is_some() {
-            match handed_over(&mut child, &group, cancel).await {
+            let begun = Instant::now();
+            let wait = HANDOVER_WAIT.min(Duration::from_millis(timeout_ms));
+            let handover = handed_over(&mut child, &group, wait, cancel).await;
+            let spent = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
+            timeout_ms = timeout_ms.saturating_sub(spent).max(1);
+            match handover {
                 Handover::Started(early) => {
                     if !early.is_empty() {
                         collect.push(&early).await;
@@ -284,7 +286,12 @@ impl Bash {
                     };
                 }
                 Handover::Cancelled => {
-                    return Ran::plain(ToolOutput::ok(Outcome::Cancelled.summary()));
+                    let summary = Outcome::Cancelled.summary();
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("exit_code".into(), serde_json::Value::Null);
+                    fields.insert("truncated".into(), false.into());
+                    let object = Object::new(fields).with_tail(summary.len());
+                    return Ran::plain(ToolOutput::ok(summary).with_object(object));
                 }
             }
         }
@@ -339,8 +346,8 @@ impl Bash {
     }
 
     /// Starts `command` as a job that lives for at most `life_ms`, and returns
-    /// once the job runs. Through a launcher that is once the job's shell
-    /// says it started, so a sandbox that cannot start is caught here.
+    /// once the job runs. Through a launcher that is once the helper says it
+    /// started the shell, so a sandbox that cannot start is caught here.
     async fn start_job(
         &self,
         jobs: &JobTable,
@@ -352,30 +359,29 @@ impl Bash {
         if jobs.full() {
             return Ran::plain(ToolOutput::error(job::full_text()));
         }
-        let command = match launcher {
-            Some(_) => Cow::Owned(format!("{STARTED_PRELUDE}{command}")),
-            None => Cow::Borrowed(command),
-        };
-        let (mut child, pid, group) = match self.start(launcher, &command) {
+        let (mut child, pid, group) = match self.start(launcher, command) {
             Ok(started) => started,
             Err(output) => return Ran::plain(output),
         };
         let early = match launcher {
             None => Vec::new(),
-            Some(_) => match handed_over(&mut child, &group, cancel).await {
-                Handover::Started(early) => early,
-                Handover::Unavailable(reason) => {
-                    return Ran {
-                        output: ToolOutput::error(format!(
-                            "the sandbox could not start ({reason})"
-                        )),
-                        unavailable: Some(reason),
-                    };
+            Some(_) => {
+                let wait = HANDOVER_WAIT.min(Duration::from_millis(life_ms));
+                match handed_over(&mut child, &group, wait, cancel).await {
+                    Handover::Started(early) => early,
+                    Handover::Unavailable(reason) => {
+                        return Ran {
+                            output: ToolOutput::error(format!(
+                                "the sandbox could not start ({reason})"
+                            )),
+                            unavailable: Some(reason),
+                        };
+                    }
+                    Handover::Cancelled => {
+                        return Ran::plain(ToolOutput::error("cancelled; the job did not start"));
+                    }
                 }
-                Handover::Cancelled => {
-                    return Ran::plain(ToolOutput::error("cancelled; the job did not start"));
-                }
-            },
+            }
         };
         match jobs.start(child, group, pid, early, life_ms).await {
             Ok(text) => {
@@ -418,30 +424,31 @@ fn unavailable(status: ExitStatus, output: &str) -> Option<String> {
     Some(rest.lines().next().unwrap_or_default().to_owned())
 }
 
-/// The line a launched shell writes to stderr before its command.
-const STARTED: &[u8] = b"reagent: command started\n";
-/// Runs first in a launched shell, on a line of its own so a syntax
-/// error in the command cannot keep it from running.
-const STARTED_PRELUDE: &str = "printf 'reagent: command started\\n' >&2\n";
-/// Stderr a launched job may write before [`STARTED`] is taken as a start.
+/// The line the sandbox helper writes to stderr once the sandbox is on, just
+/// before it runs the shell (`--say-started`). It comes before anything the
+/// command writes, and is cut from the output.
+pub const STARTED: &str = "reagent: command started\n";
+/// Stderr a launcher may write before [`STARTED`] is taken as a start.
 const HANDOVER_BYTES: usize = 4096;
-/// How long a launched job may take to say it started before it is taken as
-/// started, so a launcher that hangs cannot hold the call.
+/// How long a launcher may take to say it started before it is taken as
+/// started, so a launcher that hangs cannot hold the call; a shorter call
+/// time wins.
 const HANDOVER_WAIT: Duration = Duration::from_secs(10);
 
-/// How a launched job's start went.
+/// How a launched command's start went.
 enum Handover {
-    /// The shell runs; the stderr it wrote before its command, marker removed.
+    /// The shell runs; the stderr written before it, marker removed.
     Started(Vec<u8>),
     Unavailable(String),
     Cancelled,
 }
 
-/// Reads the launched child's stderr until its shell writes [`STARTED`], or
-/// until the launcher ends without it.
+/// Reads the launched child's stderr until the helper writes [`STARTED`], for
+/// at most `wait`, or until the launcher ends without it.
 async fn handed_over(
     child: &mut Child,
     group: &GroupGuard,
+    wait: Duration,
     cancel: &CancellationToken,
 ) -> Handover {
     let Some(mut stderr) = child.stderr.take() else {
@@ -449,7 +456,7 @@ async fn handed_over(
     };
     let mut seen = Vec::new();
     let mut buf = vec![0_u8; HANDOVER_BYTES];
-    let deadline = Instant::now() + HANDOVER_WAIT;
+    let deadline = Instant::now() + wait;
     loop {
         let read = tokio::select! {
             read = stderr.read(&mut buf) => read,
@@ -462,19 +469,21 @@ async fn handed_over(
         match read {
             Ok(n) if n > 0 => {
                 seen.extend_from_slice(&buf[..n]);
-                if let Some(at) = memchr::memmem::find(&seen, STARTED) {
+                if let Some(at) = memchr::memmem::find(&seen, STARTED.as_bytes()) {
                     seen.drain(at..at + STARTED.len());
                     child.stderr = Some(stderr);
                     return Handover::Started(seen);
                 }
-                if seen.len() > HANDOVER_BYTES && !seen.starts_with(UNAVAILABLE.as_bytes()) {
+                // Capped, so a launcher that writes on and on is held in no
+                // more than this.
+                if seen.len() > HANDOVER_BYTES {
                     child.stderr = Some(stderr);
                     return Handover::Started(seen);
                 }
             }
             _ => {
                 // A launcher reports a failed start by exiting, so a shell that
-                // closed its stderr and runs on is a started job.
+                // closed its stderr and runs on is started.
                 let status = tokio::select! {
                     status = child.wait() => status,
                     () = sleep(GRACE) => return Handover::Started(seen),
@@ -1655,7 +1664,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let launcher = fake_launcher(
             &tmp,
-            "echo \"launched $1\"\nshift\n[ \"$1\" = -- ] && shift\nexec \"$@\"",
+            "echo \"launched $1\"\nshift\n[ \"$1\" = -- ] && shift\nprintf 'reagent: command started\\n' >&2\nexec \"$@\"",
             Fallback::Required,
         )
         .await;
@@ -1796,7 +1805,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let launcher = fake_launcher(
             &tmp,
-            "shift\n[ \"$1\" = -- ] && shift\nexec \"$@\"",
+            "shift\n[ \"$1\" = -- ] && shift\nprintf 'reagent: command started\\n' >&2\nexec \"$@\"",
             Fallback::Auto,
         )
         .await;
@@ -1811,6 +1820,30 @@ mod tests {
             !bash.disabled.load(Ordering::Relaxed),
             "the sandbox stays on"
         );
+    }
+
+    /// A launcher that never says it started holds the call no longer than
+    /// the call's own time.
+    #[tokio::test]
+    async fn a_silent_launcher_keeps_the_call_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launcher = fake_launcher(&tmp, "sleep 30", Fallback::Auto).await;
+        let bash = tool(&tmp).with_launcher(launcher);
+        let begun = tokio::time::Instant::now();
+        let output = bash
+            .run(
+                r#"{"command":"echo hi","timeout_ms":400}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            begun.elapsed() < Duration::from_secs(3),
+            "took {:?}: {}",
+            begun.elapsed(),
+            output.content
+        );
+        assert!(output.content.contains("timed out"), "{}", output.content);
+        assert!(!bash.disabled.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -1934,7 +1967,8 @@ mod tests {
     }
 
     /// A launcher that passes the command on.
-    const PASS_SCRIPT: &str = "shift\n[ \"$1\" = -- ] && shift\nexec \"$@\"";
+    const PASS_SCRIPT: &str =
+        "shift\n[ \"$1\" = -- ] && shift\nprintf 'reagent: command started\\n' >&2\nexec \"$@\"";
 
     #[tokio::test]
     async fn job_through_a_launcher_starts_and_hides_the_marker() {

@@ -115,7 +115,7 @@ async fn cli_job_waits_until_a_background_line() {
             "{config}: {waited}"
         );
         assert!(waited.ends_with("\nready"), "{config}: {waited}");
-        assert!(!waited.contains("job started"), "{config}: {waited}");
+        assert!(!waited.contains("command started"), "{config}: {waited}");
     }
 }
 

@@ -2554,7 +2554,9 @@ fn launcher(
         }
         Err(error) => return Err(format!("the sandbox could not start ({error})")),
     };
-    let mut helper = vec!["--sandbox-exec".to_string()];
+    // The bash tool takes a launch as failed only before the helper says it
+    // started the shell.
+    let mut helper = vec!["--sandbox-exec".to_string(), "--say-started".to_string()];
     // Resolved once here instead of on every bash call: the shell the helper
     // runs, and the write folders that exist, canonical. A folder that is not
     // there yet keeps the old `--write` form.
