@@ -149,6 +149,30 @@ async fn sandbox_auto_stays_on_when_a_command_claims_it_is_unavailable() {
     );
 }
 
+/// Once the helper wrote its start line, a program that cannot run exits 127
+/// with its own error, not as a sandbox that could not start.
+#[tokio::test]
+async fn sandbox_exec_a_missing_program_after_the_start_line_exits_127() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let probe = helper(tmp.path(), "true").await;
+    if unavailable(&probe) {
+        return;
+    }
+    let output = Command::new(BIN)
+        .args(["--sandbox-exec", "--say-started", "--write"])
+        .arg(tmp.path())
+        .args(["--", "/nonexistent/program"])
+        .output()
+        .await
+        .expect("the binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(127), "{stderr}");
+    assert!(
+        stderr.starts_with("reagent: command started\nreagent: cannot run /nonexistent/program"),
+        "{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn sandbox_off_is_unchanged() {
     let work = tempfile::tempdir().expect("temp dir");

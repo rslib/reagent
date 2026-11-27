@@ -286,6 +286,7 @@ impl Bash {
                         unavailable: Some(reason),
                     };
                 }
+                Handover::Late(ms) => return Ran::plain(late(ms)),
                 Handover::Cancelled => {
                     let summary = Outcome::Cancelled.summary();
                     let mut fields = serde_json::Map::new();
@@ -371,12 +372,18 @@ impl Bash {
             Ok(started) => started,
             Err(output) => return Ran::plain(output),
         };
+        let mut life_ms = life_ms;
         let early = match launcher {
             None => Vec::new(),
             Some(_) => {
+                let begun = Instant::now();
                 let wait = HANDOVER_WAIT.min(Duration::from_millis(life_ms));
-                match handed_over(&mut child, &group, wait, cancel).await {
+                let handover = handed_over(&mut child, &group, wait, cancel).await;
+                let spent = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
+                life_ms = life_ms.saturating_sub(spent).max(1);
+                match handover {
                     Handover::Started(early) => early,
+                    Handover::Late(ms) => return Ran::plain(late(ms)),
                     Handover::Unavailable(reason) => {
                         return Ran {
                             output: ToolOutput::error(format!(
@@ -447,6 +454,9 @@ const HANDOVER_WAIT: Duration = Duration::from_secs(10);
 enum Handover {
     /// The shell runs; the stderr written before it, marker removed.
     Started(Vec<u8>),
+    /// The launcher did not say it started within this many ms; the group
+    /// is killed when its guard drops.
+    Late(u128),
     Unavailable(String),
     Cancelled,
 }
@@ -468,10 +478,7 @@ async fn handed_over(
     loop {
         let read = tokio::select! {
             read = stderr.read(&mut buf) => read,
-            () = tokio::time::sleep_until(deadline) => {
-                child.stderr = Some(stderr);
-                return Handover::Started(seen);
-            }
+            () = tokio::time::sleep_until(deadline) => return Handover::Late(wait.as_millis()),
             () = cancel.cancelled() => return Handover::Cancelled,
         };
         match read {
@@ -484,7 +491,7 @@ async fn handed_over(
                 }
                 // Capped, so a launcher that writes on and on is held in no
                 // more than this.
-                if seen.len() > HANDOVER_BYTES {
+                if seen.len() >= HANDOVER_BYTES {
                     child.stderr = Some(stderr);
                     return Handover::Started(seen);
                 }
@@ -492,15 +499,18 @@ async fn handed_over(
             _ => {
                 // A launcher reports a failed start by exiting, so a shell that
                 // closed its stderr and runs on is started.
+                let grace = deadline.min(Instant::now() + GRACE);
                 let status = tokio::select! {
                     status = child.wait() => status,
-                    () = sleep(GRACE) => return Handover::Started(seen),
+                    () = sleep_until(grace) => return Handover::Started(seen),
                     () = cancel.cancelled() => return Handover::Cancelled,
                 };
+                let Ok(status) = status else {
+                    return Handover::Started(seen);
+                };
+                // Reaped, so its group id may be taken again.
                 group.disarm();
-                let reason = status
-                    .ok()
-                    .and_then(|status| unavailable(status, &String::from_utf8_lossy(&seen)));
+                let reason = unavailable(status, &String::from_utf8_lossy(&seen));
                 return match reason {
                     Some(reason) => Handover::Unavailable(reason),
                     None => Handover::Started(seen),
@@ -508,6 +518,13 @@ async fn handed_over(
             }
         }
     }
+}
+
+/// The result for a launcher that did not say it started in `ms`.
+fn late(ms: u128) -> ToolOutput {
+    ToolOutput::error(format!(
+        "the sandbox did not start the command within {ms} ms; it was killed"
+    ))
 }
 
 /// The exit code of the command as an object field, `null` when it did not
@@ -1850,14 +1867,35 @@ mod tests {
             begun.elapsed(),
             output.content
         );
-        assert!(
-            output
-                .content
-                .ends_with("timed out after 400 ms; the command was killed"),
-            "{}",
-            output.content
+        assert_eq!(
+            output.content.as_ref(),
+            "the sandbox did not start the command within 400 ms; it was killed"
         );
         assert!(!bash.disabled.load(Ordering::Relaxed));
+    }
+
+    /// A background start whose launcher does not say it started within the
+    /// job's life is an error, and no start line reaches the job.
+    #[tokio::test]
+    async fn a_late_launcher_starts_no_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = "sleep 1\nprintf 'reagent: command started\\n' >&2\nshift\n[ \"$1\" = -- ] && shift\nexec \"$@\"";
+        let jobs = Arc::new(JobTable::new());
+        let bash = tool(&tmp)
+            .with_launcher(fake_launcher(&tmp, script, Fallback::Auto).await)
+            .with_jobs(Arc::clone(&jobs));
+        let output = bash
+            .run(
+                r#"{"command":"echo hi","background":true,"timeout_ms":200}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(output.is_error, "{}", output.content);
+        assert_eq!(
+            output.content.as_ref(),
+            "the sandbox did not start the command within 200 ms; it was killed"
+        );
+        assert!(jobs.stop_all().await.is_empty(), "a job was started");
     }
 
     /// A launcher that writes more than the handover holds before it exits

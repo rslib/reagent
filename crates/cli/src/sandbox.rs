@@ -12,6 +12,8 @@ use reagent_tools::bash::STARTED;
 
 /// The exit code that tells the bash tool the sandbox could not start.
 const UNAVAILABLE: u8 = 125;
+/// The exit code once the start line is written and the program cannot run.
+const CANNOT_RUN: i32 = 127;
 
 /// The run's network proxy: the address a program's proxy variables name and
 /// the port the sandbox profile allows, for a run whose `[sandbox] network`
@@ -300,9 +302,8 @@ fn on_path(program: &Path) -> bool {
 
 /// Runs the helper: sandboxes itself and replaces itself with the program, so
 /// the program keeps the helper's pid, signals included. Only an error comes
-/// back: one before the sandbox is on, or a failed exec after it, which with
-/// `--say-started` follows the start line, so the caller takes it as the
-/// program's own output and not as a sandbox that could not start.
+/// back: one before the sandbox is on, or a failed exec after it. With
+/// `--say-started` a failed exec exits 127 after the start line instead.
 pub fn helper(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     // `exec` never returns on success, so the error is all that comes back.
     let error = match run(args) {
@@ -372,10 +373,14 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, String> {
     // `exec` keeps the pid and passes a signal on to the caller as a signal,
     // so nothing waits for a child and no 128 + signal mapping is needed.
     let error = command.exec();
-    Err(format!(
-        "cannot run {}: {error}",
-        policy.program.to_string_lossy()
-    ))
+    let error = format!("cannot run {}: {error}", policy.program.to_string_lossy());
+    if policy.say_started {
+        // After the start line the sandbox is on, so this is the program's own
+        // failure, with the shell's code for a program that cannot run.
+        eprintln!("reagent: {error}");
+        std::process::exit(CANNOT_RUN);
+    }
+    Err(error)
 }
 
 /// The write folders that exist, canonical, since both backends match the
