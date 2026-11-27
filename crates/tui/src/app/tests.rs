@@ -10836,7 +10836,12 @@ fn an_empty_thinking_delta_keeps_the_reply_text_one_block() {
 
 /// The cells one terminal shows that differ from a clean draw of the same
 /// frame: text or background.
-fn stale_cells(kept: &vt100::Screen, clean: &vt100::Screen, rows: u16, columns: u16) -> Vec<String> {
+fn stale_cells(
+    kept: &vt100::Screen,
+    clean: &vt100::Screen,
+    rows: u16,
+    columns: u16,
+) -> Vec<String> {
     let mut stale = Vec::new();
     for row in 0..rows {
         for column in 0..columns {

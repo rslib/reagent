@@ -655,7 +655,10 @@ mod tests {
         };
         let text = serde_json::to_string(&approval).expect("write");
         assert!(!text.contains("\"save\""), "no save rule is no key: {text}");
-        assert!(!text.contains("\"forwards\""), "no forward is no key: {text}");
+        assert!(
+            !text.contains("\"forwards\""),
+            "no forward is no key: {text}"
+        );
         let back: Parked = serde_json::from_str(&text).expect("read");
         assert_eq!(back, approval);
         assert_eq!(back.first(), "git push");

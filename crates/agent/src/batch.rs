@@ -2459,8 +2459,10 @@ mod tests {
             .expect("the result arrived")
             .expect("the tool result");
         driver.abort();
-        assert_eq!(result, "plain", "an approved fallback must run without asking again");
+        assert_eq!(
+            result, "plain",
+            "an approved fallback must run without asking again"
+        );
         assert_eq!(ran.lock().expect("run log").len(), 1);
     }
-
 }

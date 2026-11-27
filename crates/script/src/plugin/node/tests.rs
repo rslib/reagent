@@ -4434,8 +4434,11 @@ import { realpathSync } from "fs";"#,
     .await;
     let session = temp_root();
     file_in(session.path(), "real.txt", "x").await;
-    std::os::unix::fs::symlink(session.path().join("real.txt"), session.path().join("link.txt"))
-        .expect("the link");
+    std::os::unix::fs::symlink(
+        session.path().join("real.txt"),
+        session.path().join("link.txt"),
+    )
+    .expect("the link");
     let plugins = loaded(root.path(), session.path()).await;
     let out = run(&plugins, "resolver").await;
     assert!(!out.is_error, "{:?}", out.content);
