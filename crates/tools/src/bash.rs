@@ -372,16 +372,13 @@ impl Bash {
             Ok(started) => started,
             Err(output) => return Ran::plain(output),
         };
-        let mut life_ms = life_ms;
+        // The life is a cap, not a deadline, so the handover is not taken
+        // from it and the cap text names the life asked for.
         let early = match launcher {
             None => Vec::new(),
             Some(_) => {
-                let begun = Instant::now();
                 let wait = HANDOVER_WAIT.min(Duration::from_millis(life_ms));
-                let handover = handed_over(&mut child, &group, wait, cancel).await;
-                let spent = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
-                life_ms = life_ms.saturating_sub(spent).max(1);
-                match handover {
+                match handed_over(&mut child, &group, wait, cancel).await {
                     Handover::Started(early) => early,
                     Handover::Late(ms) => return Ran::plain(late(ms)),
                     Handover::Unavailable(reason) => {
@@ -445,9 +442,9 @@ fn unavailable(status: ExitStatus, output: &str) -> Option<String> {
 pub const STARTED: &str = "reagent: command started\n";
 /// Stderr a launcher may write before [`STARTED`] is taken as a start.
 const HANDOVER_BYTES: usize = 4096;
-/// How long a launcher may take to say it started before it is taken as
-/// started, so a launcher that hangs cannot hold the call; a shorter call
-/// time wins.
+/// How long a launcher may take to say it started before the call ends with
+/// an error and the launcher is killed, so one that hangs cannot hold the
+/// call; a shorter call time wins.
 const HANDOVER_WAIT: Duration = Duration::from_secs(10);
 
 /// How a launched command's start went.
@@ -477,7 +474,7 @@ async fn handed_over(
     let deadline = Instant::now() + wait;
     loop {
         let read = tokio::select! {
-            read = stderr.read(&mut buf) => read,
+            read = stderr.read(&mut buf[..HANDOVER_BYTES - seen.len()]) => read,
             () = tokio::time::sleep_until(deadline) => return Handover::Late(wait.as_millis()),
             () = cancel.cancelled() => return Handover::Cancelled,
         };
@@ -502,7 +499,13 @@ async fn handed_over(
                 let grace = deadline.min(Instant::now() + GRACE);
                 let status = tokio::select! {
                     status = child.wait() => status,
-                    () = sleep_until(grace) => return Handover::Started(seen),
+                    () = sleep_until(grace) => {
+                        // The deadline came first: the launcher is late.
+                        if grace == deadline {
+                            return Handover::Late(wait.as_millis());
+                        }
+                        return Handover::Started(seen);
+                    }
                     () = cancel.cancelled() => return Handover::Cancelled,
                 };
                 let Ok(status) = status else {

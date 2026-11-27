@@ -13,7 +13,22 @@ use reagent_tools::bash::STARTED;
 /// The exit code that tells the bash tool the sandbox could not start.
 const UNAVAILABLE: u8 = 125;
 /// The exit code once the start line is written and the program cannot run.
-const CANNOT_RUN: i32 = 127;
+const CANNOT_RUN: u8 = 127;
+
+/// Why the helper came back instead of running the program.
+enum Failure {
+    /// The sandbox could not start.
+    Unavailable(String),
+    /// The sandbox is on and the start line written, but the program cannot
+    /// run.
+    CannotRun(String),
+}
+
+impl From<String> for Failure {
+    fn from(reason: String) -> Self {
+        Self::Unavailable(reason)
+    }
+}
 
 /// The run's network proxy: the address a program's proxy variables name and
 /// the port the sandbox profile allows, for a run whose `[sandbox] network`
@@ -306,19 +321,27 @@ fn on_path(program: &Path) -> bool {
 /// `--say-started` a failed exec exits 127 after the start line instead.
 pub fn helper(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     // `exec` never returns on success, so the error is all that comes back.
-    let error = match run(args) {
-        Err(error) => error,
+    let failure = match run(args) {
+        Err(failure) => failure,
         Ok(never) => match never {},
     };
-    eprintln!("reagent: sandbox unavailable: {error}");
-    ExitCode::from(UNAVAILABLE)
+    match failure {
+        Failure::Unavailable(reason) => {
+            eprintln!("reagent: sandbox unavailable: {reason}");
+            ExitCode::from(UNAVAILABLE)
+        }
+        Failure::CannotRun(reason) => {
+            eprintln!("reagent: {reason}");
+            ExitCode::from(CANNOT_RUN)
+        }
+    }
 }
 
 #[expect(
     clippy::disallowed_types,
     reason = "the helper runs before any runtime starts"
 )]
-fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, String> {
+fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, Failure> {
     let mut policy = parse_policy(args)?;
     if policy.program == "bash" {
         // A resolved shell needs no search; without one, a missing bash still
@@ -374,13 +397,12 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, String> {
     // so nothing waits for a child and no 128 + signal mapping is needed.
     let error = command.exec();
     let error = format!("cannot run {}: {error}", policy.program.to_string_lossy());
+    // After the start line the sandbox is on, so this is the program's own
+    // failure, with the shell's code for a program that cannot run.
     if policy.say_started {
-        // After the start line the sandbox is on, so this is the program's own
-        // failure, with the shell's code for a program that cannot run.
-        eprintln!("reagent: {error}");
-        std::process::exit(CANNOT_RUN);
+        return Err(Failure::CannotRun(error));
     }
-    Err(error)
+    Err(Failure::Unavailable(error))
 }
 
 /// The write folders that exist, canonical, since both backends match the

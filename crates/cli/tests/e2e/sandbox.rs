@@ -108,7 +108,7 @@ async fn sandbox_auto_stays_on_when_a_command_claims_it_is_unavailable() {
                 }}
             ]},
             {"text": "And again.", "calls": [
-                {"name": "bash", "arguments": {"command": "echo after"}}
+                {"name": "bash", "arguments": {"command": "echo after > ran.txt"}}
             ]},
             {"text": "Done."}
         ]
@@ -142,6 +142,10 @@ async fn sandbox_auto_stays_on_when_a_command_claims_it_is_unavailable() {
         .expect("the binary runs");
     assert_ended_normally(&output);
     assert!(planted.exists(), "the second command did not run");
+    assert!(
+        !work.path().join("work/ran.txt").exists(),
+        "the planted BASH_ENV file did not run before the third command"
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !stderr.contains("bash commands run without it"),
