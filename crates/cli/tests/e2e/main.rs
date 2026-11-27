@@ -4,6 +4,7 @@
 mod gateway;
 mod image;
 mod install;
+mod job;
 mod json;
 mod max_tokens;
 mod mcp;

@@ -1,4 +1,4 @@
-//! Native tools: read, write, edit, bash, grep, find.
+//! Native tools: read, write, edit, bash, job, grep, find.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,7 @@ pub mod bash_read;
 pub mod edit;
 pub mod find;
 pub mod grep;
+pub mod job;
 pub mod read;
 pub mod repair;
 pub mod spill;
@@ -55,6 +56,7 @@ mod tests {
     use crate::edit::Edit;
     use crate::find::Find;
     use crate::grep::Grep;
+    use crate::job::{JobTable, JobTool};
     use crate::read::Read;
     use crate::write::Write;
 
@@ -69,5 +71,7 @@ mod tests {
         assert_eq!(Edit::new(&dir).effect(), EffectClass::LocalReversible);
         assert_eq!(Write::new(&dir).effect(), EffectClass::LocalReversible);
         assert_eq!(Bash::new(&dir).effect(), EffectClass::LocalReversible);
+        let jobs = std::sync::Arc::new(JobTable::new());
+        assert_eq!(JobTool::new(jobs).effect(), EffectClass::LocalReversible);
     }
 }

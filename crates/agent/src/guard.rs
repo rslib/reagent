@@ -161,6 +161,9 @@ impl Guard {
                 Verdict::Contain(Ask::new(name, main_arg, value.as_deref(), args, reason))
             }
             (Kind::Allow, _) => Verdict::Run,
+            (Kind::Ask | Kind::Deny, Reason::Default) if tool.reaches_only_checked() => {
+                Verdict::Run
+            }
             (Kind::Deny, Reason::Rule { rule, file }) => Verdict::Refuse(ToolOutput::error(
                 format!("denied by rule {rule} in {file}; the call did not run"),
             )),
@@ -782,6 +785,50 @@ mod tests {
             guard.check(&tool, "write", r#"{"path":"src/a.rs"}"#),
             Verdict::Run
         ));
+    }
+
+    /// A job-like tool that reaches only what earlier checked calls started.
+    struct Follower {
+        spec: ToolSpec,
+    }
+
+    impl Tool for Follower {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn reaches_only_checked(&self) -> bool {
+            true
+        }
+
+        fn run<'a>(
+            &'a self,
+            _args: &'a str,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, ToolOutput> {
+            Box::pin(async { ToolOutput::ok("waited") })
+        }
+    }
+
+    /// The default does not stop a call that reaches only checked work, and a
+    /// rule that names the tool still decides it.
+    #[test]
+    fn job_a_follower_needs_no_rule_of_its_own() {
+        let tool = Follower { spec: spec("job") };
+        for default in ["deny", "ask"] {
+            let guard = guard(&["Bash(git:*)"], &[], &[], Some(default));
+            assert!(
+                matches!(guard.check(&tool, "job", "{}"), Verdict::Run),
+                "default {default}"
+            );
+        }
+        let denied = guard(&[], &[], &["job"], Some("deny"));
+        assert!(matches!(
+            denied.check(&tool, "job", "{}"),
+            Verdict::Refuse(_)
+        ));
+        let asked = guard(&[], &["job"], &[], None);
+        assert!(matches!(asked.check(&tool, "job", "{}"), Verdict::Ask(_)));
     }
 
     #[test]

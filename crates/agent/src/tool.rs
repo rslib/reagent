@@ -272,6 +272,13 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Whether a call reaches only what earlier calls that passed the rules
+    /// started, such as a `job` wait on a `bash` job: the rules' default then
+    /// lets it run, and a rule that names the tool still decides it.
+    fn reaches_only_checked(&self) -> bool {
+        false
+    }
+
     /// The argument a permission rule's pattern matches, such as `command` or `path`; `None` when no pattern applies.
     fn main_arg(&self) -> Option<&'static str> {
         None

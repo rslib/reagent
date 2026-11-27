@@ -1763,7 +1763,7 @@ fn kind_of(name: &str) -> Kind {
     match name {
         "read" => Kind::Read,
         "edit" | "write" => Kind::Edit,
-        "bash" => Kind::Execute,
+        "bash" | "job" => Kind::Execute,
         "grep" | "find" => Kind::Search,
         "fetch" | "web" => Kind::Fetch,
         _ => Kind::Other,
@@ -1797,5 +1797,16 @@ fn diff_of(name: &str, arguments: Option<&Value>, cwd: &Path) -> Option<ToolCont
             new_text: arguments["new_string"].as_str()?.to_string(),
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_a_job_call_is_execute_work() {
+        assert_eq!(kind_of("job"), Kind::Execute);
+        assert_eq!(kind_of("bash"), Kind::Execute);
     }
 }

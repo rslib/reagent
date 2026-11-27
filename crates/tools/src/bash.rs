@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -18,25 +19,29 @@ use tokio_util::sync::CancellationToken;
 use reagent_agent::tool::{EffectClass, Object, Reroute, Tool, ToolOutput, parse_args};
 use reagent_ai::ToolSpec;
 
+use crate::job::{self, JobTable};
 use crate::process_group::{self, GroupGuard};
 use crate::spill;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
+/// A background job's life cap when the call names none, and its most.
+const DEFAULT_LIFE_MS: u64 = 1_800_000;
+const MAX_LIFE_MS: u64 = 7_200_000;
 /// Bytes kept in each of the model-facing head and tail.
-const CAP: usize = 8 * 1024;
+pub(crate) const CAP: usize = 8 * 1024;
 /// Output up to this size is shown whole and not spilled.
 const CUT_AT: u64 = 2 * CAP as u64;
 /// The spill file stops growing here, so `yes` cannot fill the disk.
-const SPILL_CAP: u64 = 64 * 1024 * 1024;
+pub(crate) const SPILL_CAP: u64 = 64 * 1024 * 1024;
 /// Bytes read from a pipe at once, and the spill buffer's size, so a large
 /// output costs one read and one write per buffer, not per 4 KB. A full
 /// buffer is written, never a partial one, so the file sees one write per
 /// `BUF` bytes whatever sizes the pipes hand over.
-const BUF: usize = 64 * 1024;
+pub(crate) const BUF: usize = 64 * 1024;
 /// How long to keep reading after the shell ends. A background child that
 /// holds the pipe open would otherwise block the call until it exits.
-const GRACE: Duration = Duration::from_millis(250);
+pub(crate) const GRACE: Duration = Duration::from_millis(250);
 /// Settings that stop common tools from waiting for a person: pagers,
 /// credential prompts, editors and package-manager dialogs.
 const NON_INTERACTIVE: [(&str, &str); 7] = [
@@ -55,6 +60,8 @@ pub struct Args<'a> {
     #[serde(borrow)]
     command: Cow<'a, str>,
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    background: bool,
 }
 
 /// Why a command ended.
@@ -119,6 +126,8 @@ pub struct Bash {
     disabled: AtomicBool,
     /// Whether a plain file read runs as a `read` call; see [`crate::bash_read`].
     reads: bool,
+    /// Where a `background` call starts its job, when the session has jobs.
+    jobs: Option<Arc<JobTable>>,
     /// The writes that reached the spill file of the last call. A test shows
     /// that the buffering costs one write per `BUF` bytes.
     #[cfg(test)]
@@ -134,8 +143,36 @@ impl Bash {
             launcher: None,
             disabled: AtomicBool::new(false),
             reads: true,
+            jobs: None,
             #[cfg(test)]
             spill_writes: AtomicU64::new(0),
+        }
+    }
+
+    /// Starts a `background` call as a job in `jobs`, which the session's
+    /// `job` tool shares, and offers `background` in the spec.
+    pub fn with_jobs(mut self, jobs: Arc<JobTable>) -> Self {
+        self.spec = spec_with_jobs();
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// The table a call starts its job in: `None` for a foreground call.
+    fn job_table(&self, args: &Args<'_>) -> Option<&JobTable> {
+        self.jobs.as_deref().filter(|_| args.background)
+    }
+
+    /// The call's timeout, which for a job is its life cap.
+    fn timeout_ms(&self, args: &Args<'_>) -> u64 {
+        match self.job_table(args) {
+            Some(_) => args
+                .timeout_ms
+                .unwrap_or(DEFAULT_LIFE_MS)
+                .clamp(1, MAX_LIFE_MS),
+            None => args
+                .timeout_ms
+                .unwrap_or(DEFAULT_TIMEOUT_MS)
+                .clamp(1, MAX_TIMEOUT_MS),
         }
     }
 
@@ -152,10 +189,7 @@ impl Bash {
     }
 
     async fn run_inner(&self, args: &Args<'_>, cancel: &CancellationToken) -> ToolOutput {
-        let timeout_ms = args
-            .timeout_ms
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .clamp(1, MAX_TIMEOUT_MS);
+        let timeout_ms = self.timeout_ms(args);
         let launcher = self
             .launcher
             .as_ref()
@@ -198,10 +232,7 @@ impl Bash {
             args: without_network(&launcher.args),
             ..launcher.clone()
         };
-        let timeout_ms = args
-            .timeout_ms
-            .unwrap_or(DEFAULT_TIMEOUT_MS)
-            .clamp(1, MAX_TIMEOUT_MS);
+        let timeout_ms = self.timeout_ms(args);
         let ran = self
             .execute(Some(&launcher), args, timeout_ms, cancel)
             .await;
@@ -216,6 +247,11 @@ impl Bash {
         timeout_ms: u64,
         cancel: &CancellationToken,
     ) -> Ran {
+        if let Some(jobs) = self.job_table(args) {
+            return self
+                .start_job(jobs, launcher, &args.command, timeout_ms, cancel)
+                .await;
+        }
         let spawned = match launcher {
             Some(launcher) => launch(launcher, &self.working_dir, &args.command),
             None => spawn(&self.working_dir, &args.command),
@@ -276,6 +312,139 @@ impl Bash {
         Ran {
             output: ToolOutput::ok(text).with_object(Object::new(fields).with_tail(tail)),
             unavailable,
+        }
+    }
+
+    /// Starts `command` as a job that lives for at most `life_ms`, and returns
+    /// once the job runs. Through a launcher that is once the job's shell
+    /// says it started, so a sandbox that cannot start is caught here.
+    async fn start_job(
+        &self,
+        jobs: &JobTable,
+        launcher: Option<&Launcher>,
+        command: &str,
+        life_ms: u64,
+        cancel: &CancellationToken,
+    ) -> Ran {
+        if jobs.full() {
+            return Ran::plain(ToolOutput::error(job::full_text()));
+        }
+        let spawned = match launcher {
+            Some(launcher) => launch(
+                launcher,
+                &self.working_dir,
+                &format!("{STARTED_PRELUDE}{command}"),
+            ),
+            None => spawn(&self.working_dir, command),
+        };
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                return Ran::plain(ToolOutput::error(format!(
+                    "cannot start the command: {error}"
+                )));
+            }
+        };
+        let Some(pid) = child.id() else {
+            return Ran::plain(ToolOutput::error("cannot start the command: no process id"));
+        };
+        let mut group = GroupGuard::new(pid as i32);
+        let early = match launcher {
+            None => Vec::new(),
+            Some(_) => match handed_over(&mut child, &mut group, cancel).await {
+                Handover::Started(early) => early,
+                Handover::Unavailable(reason) => {
+                    return Ran {
+                        output: ToolOutput::error(format!(
+                            "the sandbox could not start ({reason})"
+                        )),
+                        unavailable: Some(reason),
+                    };
+                }
+                Handover::Cancelled => {
+                    return Ran::plain(ToolOutput::error("cancelled; the job did not start"));
+                }
+            },
+        };
+        match jobs.start(child, group, pid, early, life_ms).await {
+            Ok(text) => Ran::plain(ToolOutput::ok(text)),
+            Err(text) => Ran::plain(ToolOutput::error(text)),
+        }
+    }
+}
+
+/// The line a launched job's shell writes to stderr before its command.
+const STARTED: &[u8] = b"reagent: job started\n";
+/// Runs first in a launched job's shell, on a line of its own so a syntax
+/// error in the command cannot keep it from running.
+const STARTED_PRELUDE: &str = "printf 'reagent: job started\\n' >&2\n";
+/// Stderr a launched job may write before [`STARTED`] is taken as a start.
+const HANDOVER_BYTES: usize = 4096;
+/// How long a launched job may take to say it started before it is taken as
+/// started, so a launcher that hangs cannot hold the call.
+const HANDOVER_WAIT: Duration = Duration::from_secs(10);
+
+/// How a launched job's start went.
+enum Handover {
+    /// The shell runs; the stderr it wrote before its command, marker removed.
+    Started(Vec<u8>),
+    Unavailable(String),
+    Cancelled,
+}
+
+/// Reads the launched child's stderr until its shell writes [`STARTED`], or
+/// until the launcher ends without it.
+async fn handed_over(
+    child: &mut Child,
+    group: &mut GroupGuard,
+    cancel: &CancellationToken,
+) -> Handover {
+    let Some(mut stderr) = child.stderr.take() else {
+        return Handover::Started(Vec::new());
+    };
+    let mut seen = Vec::new();
+    let mut buf = vec![0_u8; HANDOVER_BYTES];
+    let deadline = Instant::now() + HANDOVER_WAIT;
+    loop {
+        let read = tokio::select! {
+            read = stderr.read(&mut buf) => read,
+            () = tokio::time::sleep_until(deadline) => {
+                child.stderr = Some(stderr);
+                return Handover::Started(seen);
+            }
+            () = cancel.cancelled() => return Handover::Cancelled,
+        };
+        match read {
+            Ok(n) if n > 0 => {
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(at) = memchr::memmem::find(&seen, STARTED) {
+                    seen.drain(at..at + STARTED.len());
+                    child.stderr = Some(stderr);
+                    return Handover::Started(seen);
+                }
+                if seen.len() > HANDOVER_BYTES && !seen.starts_with(UNAVAILABLE.as_bytes()) {
+                    child.stderr = Some(stderr);
+                    return Handover::Started(seen);
+                }
+            }
+            _ => {
+                // A launcher reports a failed start by exiting, so a shell that
+                // closed its stderr and runs on is a started job.
+                let status = tokio::select! {
+                    status = child.wait() => status,
+                    () = sleep(GRACE) => return Handover::Started(seen),
+                    () = cancel.cancelled() => return Handover::Cancelled,
+                };
+                group.disarm();
+                let text = String::from_utf8_lossy(&seen);
+                if let Ok(status) = status
+                    && status.code() == Some(UNAVAILABLE_CODE)
+                    && let Some(rest) = text.strip_prefix(UNAVAILABLE)
+                {
+                    return Handover::Unavailable(rest.lines().next().unwrap_or_default().into());
+                }
+                return Handover::Started(seen);
+            }
         }
     }
 }
@@ -411,7 +580,7 @@ async fn run_and_collect(
     (outcome, collect, pipe_held)
 }
 
-async fn read_some<R>(pipe: &mut Option<R>, buf: &mut [u8]) -> io::Result<usize>
+pub(crate) async fn read_some<R>(pipe: &mut Option<R>, buf: &mut [u8]) -> io::Result<usize>
 where
     R: AsyncRead + Unpin,
 {
@@ -436,7 +605,7 @@ struct Collect {
 }
 
 #[derive(Default)]
-enum Spill {
+pub(crate) enum Spill {
     #[default]
     None,
     Open {
@@ -485,20 +654,7 @@ impl Collect {
             let take = chunk.len().min(CAP - self.head.len());
             self.head.extend_from_slice(&chunk[..take]);
         }
-        // The last `CAP` bytes are the tail. A chunk at least `CAP` long is
-        // kept whole, its front dropped once, rather than byte by byte.
-        if chunk.len() >= CAP {
-            self.tail.clear();
-            self.tail.extend_from_slice(&chunk[chunk.len() - CAP..]);
-        } else {
-            self.tail.extend_from_slice(chunk);
-            // Old bytes are dropped only once there are `CAP` of them, so the
-            // copies of the front amortise.
-            let overflow = self.tail.len().saturating_sub(2 * CAP);
-            if overflow > 0 {
-                self.tail.drain(..overflow);
-            }
-        }
+        push_tail(&mut self.tail, chunk, CAP);
     }
 
     /// The first `total` bytes of the stream, in one buffer of the size it
@@ -583,9 +739,27 @@ impl Collect {
     }
 }
 
+/// Adds `chunk` to `tail`, which keeps the last `cap` to `2 * cap` bytes of a
+/// stream. A chunk at least `cap` long is kept whole, its front dropped once,
+/// rather than byte by byte.
+pub(crate) fn push_tail(tail: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    if chunk.len() >= cap {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - cap..]);
+    } else {
+        tail.extend_from_slice(chunk);
+        // Old bytes are dropped only once there are `cap` of them, so the
+        // copies of the front amortise.
+        let overflow = tail.len().saturating_sub(2 * cap);
+        if overflow > 0 {
+            tail.drain(..overflow);
+        }
+    }
+}
+
 /// Opens a new spill file in this run's folder and buffers `prefix`, the output
 /// before the cut.
-async fn open_spill(prefix: &[u8]) -> Spill {
+pub(crate) async fn open_spill(prefix: &[u8]) -> Spill {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     match spill::folder().await {
         Ok(folder) => open_spill_in(folder, &NEXT, prefix).await,
@@ -644,7 +818,7 @@ async fn open_spill_in(folder: &Path, next: &AtomicU64, prefix: &[u8]) -> Spill 
 /// Adds `bytes` to the spill buffer and writes it to the file in `BUF` blocks,
 /// so the file costs one write per `BUF` bytes whatever sizes the pipes hand
 /// over.
-async fn buffer_spill(
+pub(crate) async fn buffer_spill(
     file: &mut tokio::fs::File,
     buffer: &mut Vec<u8>,
     mut bytes: &[u8],
@@ -678,7 +852,7 @@ fn head_text(bytes: &[u8]) -> Cow<'_, str> {
 }
 
 /// Decodes the tail, dropping a character that the cut split at the start.
-fn tail_text(bytes: &[u8]) -> Cow<'_, str> {
+pub(crate) fn tail_text(bytes: &[u8]) -> Cow<'_, str> {
     let start = bytes
         .iter()
         .take(3)
@@ -712,6 +886,25 @@ pub fn spec() -> ToolSpec {
     }
 }
 
+/// Builds the spec of a `bash` whose session has the `job` tool: [`spec`]
+/// with `background` and the longer timeout of a job.
+pub fn spec_with_jobs() -> ToolSpec {
+    let mut spec = spec();
+    spec.description.push_str(
+        " With `background` it starts a job and returns its id; wait with `job`, not sleep.",
+    );
+    spec.input_schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "command": { "type": "string", "description": "The shell command to run." },
+            "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 7200000, "description": "Timeout in milliseconds; default 120000, max 600000; a job's life: default 1800000." },
+            "background": { "type": "boolean" }
+        },
+        "required": ["command"]
+    });
+    spec
+}
+
 impl Tool for Bash {
     fn spec(&self) -> &ToolSpec {
         &self.spec
@@ -737,6 +930,9 @@ impl Tool for Bash {
             return None;
         }
         let arguments = parse_args::<Args<'a>>(args).ok()?;
+        if arguments.background {
+            return None;
+        }
         // The pure parse first: a command that is no read form allocates no
         // future and touches no file.
         let read = crate::bash_read::classify(&arguments.command)?.into_owned();
@@ -1445,6 +1641,150 @@ mod tests {
             .await;
         assert!(!output.is_error);
         assert_eq!(output.content.as_ref(), "exit code: 125");
+    }
+
+    /// The spec of a session without jobs, as trunk sent it before jobs: the
+    /// prompt cache and the prompt budget of the default tools depend on it.
+    const TRUNK_SPEC: &str = r#"{"name":"bash","description":"Run a shell command with `bash -c` in the working directory. stdout and stderr are merged. Stdin is empty. Output over 16 KB keeps the first and last 8 KB and saves the full output to a file. Start a long-running server in the background with its output redirected to a file.","input_schema":{"properties":{"command":{"description":"The shell command to run.","type":"string"},"timeout_ms":{"description":"Timeout in milliseconds; default 120000.","maximum":600000,"minimum":1,"type":"integer"}},"required":["command"],"type":"object"}}"#;
+
+    #[test]
+    fn job_spec_without_jobs_is_the_trunk_spec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = serde_json::to_string(tool(&tmp).spec()).unwrap();
+        assert_eq!(spec, TRUNK_SPEC);
+        assert_eq!(serde_json::to_string(&super::spec()).unwrap(), TRUNK_SPEC);
+    }
+
+    #[test]
+    fn job_spec_with_jobs_offers_background() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bash = tool(&tmp).with_jobs(Arc::new(JobTable::new()));
+        let spec = bash.spec();
+        assert_eq!(spec, &spec_with_jobs());
+        assert!(spec.description.starts_with(&super::spec().description));
+        assert_eq!(
+            spec.input_schema["properties"]["background"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            spec.input_schema["properties"]["timeout_ms"]["maximum"],
+            7_200_000
+        );
+    }
+
+    /// Without the job tool `background` is no argument of the spec, so a
+    /// call that sends it runs in the foreground as before.
+    #[tokio::test]
+    async fn job_background_without_jobs_runs_in_the_foreground() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = run(&tmp, r#"{"command":"echo hi","background":true}"#).await;
+        assert_eq!(output.content.as_ref(), "hi\nexit code: 0");
+    }
+
+    #[test]
+    fn job_background_skips_the_read_reroute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bash = tool(&tmp).with_jobs(Arc::new(JobTable::new()));
+        assert!(bash.reroute(r#"{"command":"cat a.txt"}"#).is_some());
+        assert!(
+            bash.reroute(r#"{"command":"cat a.txt","background":true}"#)
+                .is_none()
+        );
+    }
+
+    /// A launcher that passes the command on.
+    const PASS_SCRIPT: &str = "shift\n[ \"$1\" = -- ] && shift\nexec \"$@\"";
+
+    #[tokio::test]
+    async fn job_through_a_launcher_starts_and_hides_the_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(JobTable::new());
+        let bash = tool(&tmp)
+            .with_launcher(fake_launcher(&tmp, PASS_SCRIPT, Fallback::Required).await)
+            .with_jobs(Arc::clone(&jobs));
+        let started = bash
+            .run(
+                r#"{"command":"echo out; echo err >&2","background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.content);
+        assert!(
+            started.content.starts_with("job 1 started"),
+            "{}",
+            started.content
+        );
+        let job = crate::job::JobTool::new(jobs);
+        let output = job.run(r#"{"id":1}"#, &CancellationToken::new()).await;
+        let text = output.content.as_ref();
+        assert!(text.starts_with("job 1: exit code 0 after "), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.contains(&"out") && lines.contains(&"err"), "{text}");
+        assert!(!text.contains("job started"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn job_unavailable_sandbox_refuses_when_required() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(JobTable::new());
+        let bash = tool(&tmp)
+            .with_launcher(fake_launcher(&tmp, UNAVAILABLE_SCRIPT, Fallback::Required).await)
+            .with_jobs(Arc::clone(&jobs));
+        let output = bash
+            .run(
+                r#"{"command":"touch marker","background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(output.is_error);
+        assert_eq!(
+            output.content.as_ref(),
+            "the sandbox could not start (test reason); the command did not run"
+        );
+        assert!(!jobs.any(), "a job was recorded");
+        sleep(Duration::from_millis(200)).await;
+        assert!(!tmp.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn job_unavailable_sandbox_falls_back_in_auto() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(JobTable::new());
+        let bash = tool(&tmp)
+            .with_launcher(fake_launcher(&tmp, UNAVAILABLE_SCRIPT, Fallback::Auto).await)
+            .with_jobs(Arc::clone(&jobs));
+        let started = bash
+            .run(
+                r#"{"command":"echo plain","background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            started.content.starts_with("job 1 started"),
+            "{}",
+            started.content
+        );
+        assert!(bash.disabled.load(Ordering::Relaxed));
+        let job = crate::job::JobTool::new(jobs);
+        let output = job.run(r#"{"id":1}"#, &CancellationToken::new()).await;
+        assert!(output.content.ends_with("\nplain"), "{}", output.content);
+    }
+
+    #[tokio::test]
+    async fn job_contained_start_with_no_sandbox_waits_for_a_person() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(JobTable::new());
+        let bash = tool(&tmp)
+            .with_launcher(fake_launcher(&tmp, UNAVAILABLE_SCRIPT, Fallback::Auto).await)
+            .with_jobs(Arc::clone(&jobs));
+        let output = bash
+            .run_contained(
+                r#"{"command":"echo one","background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(output.is_none(), "no fallback for a contained start");
+        assert!(!jobs.any());
     }
 
     #[tokio::test]

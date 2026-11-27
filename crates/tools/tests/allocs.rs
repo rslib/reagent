@@ -14,6 +14,7 @@ use reagent_tools::bash::Bash;
 use reagent_tools::edit::Edit;
 use reagent_tools::find::Find;
 use reagent_tools::grep::Grep;
+use reagent_tools::job::{JobTable, JobTool};
 use reagent_tools::read::Read;
 use reagent_tools::write::Write;
 use tokio_util::sync::CancellationToken;
@@ -282,6 +283,66 @@ fn perf_capture_eight_megabytes_does_not_allocate_per_chunk() {
         capture_blocks < CAPTURE_BLOCKS,
         "{capture_blocks} blocks for {CAPTURE_BYTES} bytes through the capture, over \
          {CAPTURE_BLOCKS}"
+    );
+}
+
+/// Bytes the job case writes.
+const JOB_BYTES: u64 = 1024 * 1024;
+
+/// The most blocks one background start and one `job` wait on 1 MiB of
+/// output may allocate: 429 measured on macOS, around the spawn, the spill
+/// writes, the pipes and the pump task, none per chunk or per byte.
+const JOB_BLOCKS: u64 = 520;
+const _: () = assert!(JOB_BLOCKS < 1000);
+
+/// A job's pump keeps a ring and spills in whole buffers, so 1 MiB through a
+/// job must not allocate per chunk or per byte, and the wait that reads it
+/// back allocates its result once.
+#[test]
+fn perf_job_one_megabyte_does_not_allocate_per_chunk() {
+    let _serial = serial();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let table = std::sync::Arc::new(JobTable::new());
+    let bash = Bash::new(tmp.path()).with_jobs(std::sync::Arc::clone(&table));
+    let job = JobTool::new(std::sync::Arc::clone(&table));
+    let start = format!(
+        r#"{{"command":"head -c {JOB_BYTES} /dev/zero | tr '\\000' x","background":true}}"#
+    );
+    let cancel = CancellationToken::new();
+    // The first spill of a process sweeps the folders earlier runs left.
+    runtime
+        .block_on(reagent_tools::spill::folder())
+        .expect("the run folder");
+    let mut output = None;
+    let job_blocks = blocks(|| {
+        output = Some(runtime.block_on(async {
+            let started = bash.run(&start, &cancel).await;
+            assert!(!started.is_error, "{}", started.content);
+            job.run(r#"{"id":1,"wait_s":60}"#, &cancel).await
+        }));
+    });
+    let output = output.expect("the job call ran");
+    assert!(
+        output.content.starts_with("job 1: exit code 0 after "),
+        "{}",
+        &output.content[..output.content.len().min(200)]
+    );
+    assert!(
+        output.content.contains(&format!(
+            "[new output: {JOB_BYTES} bytes, the last 4096 below; "
+        )),
+        "{}",
+        &output.content[..output.content.len().min(200)]
+    );
+
+    eprintln!("blocks: {job_blocks} for {JOB_BYTES} bytes through a job");
+    assert!(
+        job_blocks < JOB_BLOCKS,
+        "{job_blocks} blocks for {JOB_BYTES} bytes through a job, over {JOB_BLOCKS}"
     );
 }
 

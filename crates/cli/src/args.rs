@@ -44,8 +44,8 @@ const DEFAULT_CHAT_POLICIES: [&str; 4] = ["budget", "compact", "mask", "snapshot
 const DEFAULT_MAX_TOKENS: u32 = 64_000;
 
 /// The tool names a `--tools` value may select.
-pub const TOOL_NAMES: [&str; 8] = [
-    "bash", "edit", "find", "grep", "read", "write", "codemode", "ask",
+pub const TOOL_NAMES: [&str; 9] = [
+    "bash", "edit", "find", "grep", "read", "write", "codemode", "ask", "job",
 ];
 
 /// Whether the folded `--tools` list writes a plain list at all, and whether
@@ -60,6 +60,8 @@ fn codemode_in_tools(folded: &[String]) -> (bool, bool) {
 
 /// The tools with no `--tools` flag. `codemode` joins them only when asked
 /// for: a script the model writes costs a turn more than the calls it saves.
+/// `job`, and with it the `background` argument of `bash`, joins only when
+/// asked for until a measured run shows it pays.
 pub(crate) const DEFAULT_TOOLS: [&str; 7] =
     ["bash", "edit", "find", "grep", "read", "write", "ask"];
 
@@ -404,8 +406,8 @@ fn usage() -> &'static str {
         "      --cwd <dir>      the working directory for the tools (default: current dir)\n",
         "      --profile <name>  read <config dir>/profiles/<name>.toml over the global config;\n",
         "                       REAGENT_PROFILE names one too\n",
-        "  -t, --tools <list>   tools: bash, edit, find, grep, read, write, codemode, ask;\n",
-        "                       +name adds, -name removes, plain names replace (default: all but codemode)\n",
+        "  -t, --tools <list>   tools: bash, edit, find, grep, read, write, codemode, ask, job;\n",
+        "                       +name adds, -name removes, plain names replace (default: all but codemode, job)\n",
         "      --mcp <list>     MCP servers to start: +name adds, -name removes, plain names replace\n",
         "      --mcp-spec <json>  start an MCP server given as ACP session/new JSON; repeatable\n",
         "      --no-mcp         start no MCP server\n",
@@ -2024,6 +2026,23 @@ mod tests {
             args.tools.iter().any(|name| name == "ask"),
             "{:?}",
             args.tools
+        );
+    }
+
+    #[test]
+    fn job_is_off_by_default_and_added_by_name() {
+        let args = run(&["-p", "task"]);
+        assert!(
+            !args.tools.iter().any(|name| name == "job"),
+            "{:?}",
+            args.tools
+        );
+        let args = run(&["-p", "task", "--tools", "+job"]);
+        assert_eq!(
+            args.tools,
+            [
+                "ask", "bash", "edit", "find", "grep", "job", "read", "write"
+            ]
         );
     }
 

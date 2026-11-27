@@ -40,6 +40,7 @@ use reagent_tools::bash::{Bash, Fallback, Launcher};
 use reagent_tools::edit::Edit;
 use reagent_tools::find::Find;
 use reagent_tools::grep::Grep;
+use reagent_tools::job::{JobTable, JobTool};
 use reagent_tools::read::Read;
 use reagent_tools::write::Write;
 
@@ -646,12 +647,18 @@ pub async fn run(mut args: Args) -> ExitCode {
             .map(|adapter| adapter.spec().name.clone())
             .collect(),
     });
+    // The session's jobs, when the run offers `job`: one table that `bash`
+    // and `job` share, in the direct tools and in a script's tools alike.
+    let jobs = chosen(&args.tools, reagent_tools::job::NAME).then(|| Arc::new(JobTable::new()));
     let mut registry = tools(
         &cwd,
         &args.skip,
         archive.as_ref(),
-        launcher,
-        args.bash_reads,
+        BashSetup {
+            launcher,
+            reads: args.bash_reads,
+            jobs: jobs.clone(),
+        },
         &args.tools,
         codemode,
     );
@@ -1195,6 +1202,12 @@ pub async fn run(mut args: Args) -> ExitCode {
         reason = TurnEndReason::Error;
     }
 
+    // A job outlives no session: nothing could wait on it or stop it after.
+    if let Some(jobs) = &jobs {
+        for id in jobs.stop_all().await {
+            eprintln!("reagent: job {id} was stopped at run end");
+        }
+    }
     stop_servers(servers).await;
     // The part is closed and the list entry says how the run ended, so a crash
     // before this leaves the entry open.
@@ -2702,14 +2715,22 @@ pub(crate) fn codemode_wall(wall: Option<u64>, deadline: Option<u64>) -> Duratio
     deadline.map_or(wall, |seconds| Duration::from_secs(seconds).min(wall))
 }
 
+/// What a run's `bash` needs: the sandbox launcher, whether a plain file read
+/// runs as `read`, and the session's jobs when the run offers `job`.
+#[derive(Clone, Default)]
+struct BashSetup {
+    launcher: Option<Launcher>,
+    reads: bool,
+    jobs: Option<Arc<JobTable>>,
+}
+
 /// Adds the direct tools `selected` names to `registry`.
 fn direct_tools(
     registry: &mut Registry,
     cwd: &std::path::Path,
     skip: &[String],
     touched: reagent_tools::repair::Touched,
-    launcher: Option<Launcher>,
-    bash_reads: bool,
+    shell: BashSetup,
     selected: &[String],
 ) {
     if chosen(selected, "read") {
@@ -2722,11 +2743,17 @@ fn direct_tools(
         registry.add(Edit::new(cwd).with_touched(touched));
     }
     if chosen(selected, "bash") {
-        let bash = Bash::new(cwd).with_reads(bash_reads);
-        registry.add(match launcher {
-            Some(launcher) => bash.with_launcher(launcher),
-            None => bash,
-        });
+        let mut bash = Bash::new(cwd).with_reads(shell.reads);
+        if let Some(launcher) = shell.launcher {
+            bash = bash.with_launcher(launcher);
+        }
+        if let Some(jobs) = &shell.jobs {
+            bash = bash.with_jobs(Arc::clone(jobs));
+        }
+        registry.add(bash);
+    }
+    if let Some(jobs) = shell.jobs {
+        registry.add(JobTool::new(jobs));
     }
     if chosen(selected, "grep") {
         registry.add(Grep::new(cwd).with_skip(skip.iter().cloned()));
@@ -2946,8 +2973,7 @@ fn tools(
     cwd: &std::path::Path,
     skip: &[String],
     archive: Option<&Arc<Archive>>,
-    launcher: Option<Launcher>,
-    bash_reads: bool,
+    shell: BashSetup,
     selected: &[String],
     codemode: Option<CodemodeSetup>,
 ) -> Registry {
@@ -2964,8 +2990,7 @@ fn tools(
             cwd,
             skip,
             touched.clone(),
-            launcher.clone(),
-            bash_reads,
+            shell.clone(),
             selected,
         );
         // A server's tools are in the script's registry, hidden from the model,
@@ -2992,15 +3017,7 @@ fn tools(
         }
         script
     });
-    direct_tools(
-        &mut registry,
-        cwd,
-        skip,
-        touched,
-        launcher,
-        bash_reads,
-        selected,
-    );
+    direct_tools(&mut registry, cwd, skip, touched, shell, selected);
     if let Some(archive) = archive {
         registry.add(Expand::new(Arc::clone(archive)));
     }
@@ -3509,8 +3526,7 @@ mod tests {
             std::path::Path::new("."),
             &[],
             None,
-            None,
-            true,
+            BashSetup::plain(true),
             &default_tools(),
             None,
         );
@@ -3831,8 +3847,7 @@ mod tests {
             std::path::Path::new("."),
             &[],
             None,
-            None,
-            true,
+            BashSetup::plain(true),
             &selected,
             None,
         );
@@ -3856,8 +3871,7 @@ mod tests {
             std::path::Path::new("."),
             &[],
             None,
-            None,
-            true,
+            BashSetup::plain(true),
             &default_tools(),
             None,
         );
@@ -3884,8 +3898,7 @@ mod tests {
             std::path::Path::new("."),
             &[],
             Some(&archive),
-            None,
-            true,
+            BashSetup::plain(true),
             &default_tools(),
             None,
         );
@@ -4292,13 +4305,27 @@ mod tests {
     fn bash_reads_off_keeps_every_command_in_bash() {
         let cwd = std::path::Path::new(".");
         let args = r#"{"command":"cat Cargo.toml"}"#;
-        let on = tools(cwd, &[], None, None, true, &default_tools(), None);
+        let on = tools(
+            cwd,
+            &[],
+            None,
+            BashSetup::plain(true),
+            &default_tools(),
+            None,
+        );
         assert!(
             on.resolve("bash")
                 .and_then(|bash| bash.reroute(args))
                 .is_some()
         );
-        let off = tools(cwd, &[], None, None, false, &default_tools(), None);
+        let off = tools(
+            cwd,
+            &[],
+            None,
+            BashSetup::plain(false),
+            &default_tools(),
+            None,
+        );
         assert!(
             off.resolve("bash")
                 .and_then(|bash| bash.reroute(args))
@@ -4313,6 +4340,44 @@ mod tests {
 
     fn default_tools() -> Vec<String> {
         named(&["bash", "edit", "find", "grep", "read", "write"])
+    }
+
+    impl BashSetup {
+        /// No sandbox and no jobs.
+        fn plain(reads: bool) -> Self {
+            Self {
+                reads,
+                ..Self::default()
+            }
+        }
+    }
+
+    /// A run that offers `job` gives its `bash` and its `job` one table, and
+    /// widens the `bash` spec with `background`.
+    #[tokio::test]
+    async fn job_tools_share_one_table() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let shell = BashSetup {
+            jobs: Some(Arc::new(JobTable::new())),
+            ..BashSetup::plain(true)
+        };
+        let registry = tools(tmp.path(), &[], None, shell, &named(&["bash", "job"]), None);
+        let names: Vec<&str> = registry.names().collect();
+        assert_eq!(names, ["bash", "job"]);
+        let bash = registry.get("bash").expect("bash");
+        assert_eq!(bash.spec(), &reagent_tools::bash::spec_with_jobs());
+        let cancel = CancellationToken::new();
+        let started = bash
+            .run(r#"{"command":"echo shared","background":true}"#, &cancel)
+            .await;
+        assert!(
+            started.content.starts_with("job 1 started"),
+            "{}",
+            started.content
+        );
+        let job = registry.get("job").expect("job");
+        let output = job.run(r#"{"id":1}"#, &cancel).await;
+        assert!(output.content.ends_with("\nshared"), "{}", output.content);
     }
 
     /// The rules and wall time a run that lists `codemode` gives it.
@@ -4343,7 +4408,14 @@ mod tests {
     #[test]
     fn codemode_tools_off_by_default() {
         let cwd = std::path::Path::new(".");
-        let registry = tools(cwd, &[], None, None, true, &default_tools(), None);
+        let registry = tools(
+            cwd,
+            &[],
+            None,
+            BashSetup::plain(true),
+            &default_tools(),
+            None,
+        );
         let names: Vec<&str> = registry.names().collect();
         assert_eq!(names, ["bash", "edit", "find", "grep", "read", "write"]);
         let before = hand_built(cwd);
@@ -4364,8 +4436,7 @@ mod tests {
             tmp.path(),
             &[],
             None,
-            None,
-            true,
+            BashSetup::plain(true),
             &selected,
             Some(codemode_setup()),
         );
@@ -4439,8 +4510,7 @@ mod tests {
             std::path::Path::new("."),
             &[],
             None,
-            None,
-            true,
+            BashSetup::plain(true),
             &default_tools(),
             None,
         );
@@ -4470,8 +4540,22 @@ mod tests {
         // A run with no `mcp.toml` picks no server, so its request is the one
         // that had no server support at all.
         let servers = reagent_mcp::Servers::start(&[], None);
-        let plain = tools(cwd, &[], None, None, true, &default_tools(), None);
-        let started = tools(cwd, &[], None, None, true, &default_tools(), None);
+        let plain = tools(
+            cwd,
+            &[],
+            None,
+            BashSetup::plain(true),
+            &default_tools(),
+            None,
+        );
+        let started = tools(
+            cwd,
+            &[],
+            None,
+            BashSetup::plain(true),
+            &default_tools(),
+            None,
+        );
         assert_eq!(
             serde_json::to_string(plain.specs()).unwrap(),
             serde_json::to_string(started.specs()).unwrap()
@@ -4481,8 +4565,7 @@ mod tests {
             cwd,
             &[],
             None,
-            None,
-            true,
+            BashSetup::plain(true),
             &selected,
             Some(codemode_setup()),
         );
@@ -4490,8 +4573,7 @@ mod tests {
             cwd,
             &[],
             None,
-            None,
-            true,
+            BashSetup::plain(true),
             &selected,
             Some(CodemodeSetup {
                 hook: reagent_script::codemode::HookSlot::default(),
@@ -4524,8 +4606,7 @@ mod tests {
             tmp.path(),
             &[],
             None,
-            None,
-            true,
+            BashSetup::plain(true),
             &selected,
             Some(codemode_setup()),
         );

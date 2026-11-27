@@ -34,6 +34,12 @@ mod worker;
 #[cfg(test)]
 const PROMPT_BUDGET: usize = 1040;
 
+/// The estimated-token cap of a run that offers `job`, which is off by
+/// default: the default set, the wider `bash` spec and the `job` spec. 1193
+/// measured, 158 over the default set.
+#[cfg(test)]
+const JOB_PROMPT_BUDGET: usize = 1200;
+
 /// Runs the gateway, which needs the terminal UI's worker and file watcher.
 #[cfg(feature = "tui")]
 fn gateway(
@@ -169,6 +175,24 @@ fn budget_bytes() -> usize {
     serialized.len() + prompt.len()
 }
 
+/// [`budget_bytes`] for a plain `-p` run with `--tools +job`.
+#[cfg(test)]
+fn job_budget_bytes() -> usize {
+    let specs = [
+        reagent_tools::read::spec(),
+        reagent_tools::edit::spec(),
+        reagent_tools::write::spec(),
+        reagent_tools::bash::spec_with_jobs(),
+        reagent_tools::job::spec(),
+        reagent_tools::grep::spec(),
+        reagent_tools::find::spec(),
+        reagent_agent::archive::spec(),
+    ];
+    let serialized = serde_json::to_string(&specs).expect("tool specs serialize");
+    let prompt = prompt::system_with("examples/", "");
+    serialized.len() + prompt.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +206,26 @@ mod tests {
         assert!(
             estimated < PROMPT_BUDGET,
             "prompt and tool specs estimated at {estimated} tokens ({bytes} bytes), over {PROMPT_BUDGET}"
+        );
+    }
+
+    #[test]
+    fn job_prompt_budget() {
+        let bytes = job_budget_bytes();
+        let estimated = crate::prompt::estimate_tokens(bytes);
+        let size = |spec| {
+            serde_json::to_string(&spec)
+                .expect("a spec serializes")
+                .len()
+        };
+        let job = size(reagent_tools::job::spec());
+        let wider = size(reagent_tools::bash::spec_with_jobs()) - size(reagent_tools::bash::spec());
+        eprintln!(
+            "+job: {estimated} tokens ({bytes} bytes); job spec {job} bytes, bash spec {wider} bytes wider"
+        );
+        assert!(
+            estimated < JOB_PROMPT_BUDGET,
+            "prompt and tool specs with job estimated at {estimated} tokens ({bytes} bytes), over {JOB_PROMPT_BUDGET}"
         );
     }
 
