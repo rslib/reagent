@@ -177,6 +177,47 @@ async fn sandbox_exec_a_missing_program_after_the_start_line_exits_127() {
     );
 }
 
+/// A write folder that became a link since the run started opens nothing:
+/// the helper keeps a folder only while its path is still its own.
+#[tokio::test]
+async fn sandbox_exec_a_write_folder_swapped_for_a_link_opens_nothing() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tokio::fs::canonicalize(tmp.path())
+        .await
+        .expect("canonical");
+    let probe = helper(&root, "true").await;
+    if unavailable(&probe) {
+        return;
+    }
+    let outside = root.join("outside");
+    let work = root.join("work");
+    tokio::fs::create_dir_all(&outside).await.expect("outside");
+    tokio::fs::create_dir_all(work.join("inner"))
+        .await
+        .expect("inner");
+    // As a command of an earlier call would: the inner folder is now a link.
+    tokio::fs::remove_dir(work.join("inner"))
+        .await
+        .expect("remove");
+    tokio::fs::symlink(&outside, work.join("inner"))
+        .await
+        .expect("plant");
+    let output = Command::new(BIN)
+        .args(["--sandbox-exec", "--write-resolved"])
+        .arg(work.join("inner"))
+        .args(["--", "sh", "-c"])
+        .arg(format!("echo x > '{}'", outside.join("made.txt").display()))
+        .current_dir(&root)
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(
+        !outside.join("made.txt").exists(),
+        "a write went through the planted link: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[tokio::test]
 async fn sandbox_off_is_unchanged() {
     let work = tempfile::tempdir().expect("temp dir");
@@ -245,9 +286,10 @@ async fn sandbox_exec_keeps_the_helper_pid_on_a_signal() {
 #[tokio::test]
 async fn sandbox_exec_runs_a_program_copied_into_a_write_folder() {
     let tmp = tempfile::tempdir().expect("temp dir");
+    let write = tokio::fs::canonicalize(tmp.path()).await.expect("canonical");
     let output = Command::new(BIN)
         .args(["--sandbox-exec", "--write"])
-        .arg(tmp.path())
+        .arg(&write)
         .args([
             "--",
             "sh",
@@ -290,8 +332,11 @@ async fn sandbox_helper_runs_a_program() {
     }
 }
 
-/// Runs `script` with `sh -c` in the helper, allowed to write only `write`.
+/// Runs `script` with `sh -c` in the helper, allowed to write only `write`,
+/// named by its canonical path as the run names it.
 async fn helper(write: &Path, script: &str) -> std::process::Output {
+    let write = tokio::fs::canonicalize(write).await.expect("canonical");
+    let write = write.as_path();
     Command::new(BIN)
         .args(["--sandbox-exec", "--write"])
         .arg(write)
@@ -520,7 +565,8 @@ async fn sandbox_backend_links_no_gpl_crate() {
 ))]
 async fn helper_bash(write: &Path, network: bool, script: &str) -> std::process::Output {
     let mut command = Command::new(BIN);
-    command.args(["--sandbox-exec", "--write"]).arg(write);
+    let write = tokio::fs::canonicalize(write).await.expect("canonical");
+    command.args(["--sandbox-exec", "--write"]).arg(&write);
     if network {
         command.arg("--network");
     }

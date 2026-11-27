@@ -2566,7 +2566,7 @@ fn launcher(
     }
     let mut folders = vec![cwd.to_path_buf(), std::env::temp_dir()];
     folders.extend(args.write.iter().cloned());
-    helper.extend(write_args(&folders));
+    helper.extend(write_args(cwd, &folders));
     if args.network {
         helper.push("--network".into());
     } else if let Some(port) = proxy {
@@ -2668,74 +2668,128 @@ fn executable(path: &std::path::Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// `path` as the file system resolves it, or none when it is not there.
-/// The helper's write flags for `dirs`: each folder that exists, canonical,
-/// and each missing one as given. A folder inside another one is left out, as
-/// the outer one covers it: the sandbox opens each folder by its path at each
-/// start, so a command could swap an inner one for a link to anywhere. A
-/// folder reached through a link that sits inside another write folder is
-/// left out too, with a warning: a command of an earlier run may have planted
-/// that link.
-fn write_args(dirs: &[std::path::PathBuf]) -> Vec<String> {
-    let mut all: Vec<std::path::PathBuf> = Vec::new();
+/// The helper's write flags for `dirs`, relative ones taken from `cwd`. Each
+/// folder is named by the path the file system gives it now, with no link in
+/// it: a folder that exists as its canonical path, a missing one as the
+/// canonical path of its nearest parent and the rest. Left out, with a
+/// warning: a path with `..`, one that is a link or a file, and one reached
+/// through a link that sits inside another write folder, since a command may
+/// have planted it. A folder inside another one is left out too, as the
+/// outer one covers it. The helper keeps a folder only while its path still
+/// has no link, so a link planted later opens nothing.
+fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String> {
+    let skip = |dir: &std::path::Path, why: &str| {
+        eprintln!("reagent: the sandbox leaves out {}: {why}", dir.display());
+    };
+    let mut given: Vec<std::path::PathBuf> = Vec::new();
     for dir in dirs {
-        if let Some(dir) = canonical(dir).filter(|dir| dir.is_dir())
-            && !all.contains(&dir)
+        let dir = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            cwd.join(dir)
+        };
+        if dir
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
         {
-            all.push(dir);
+            skip(&dir, "it has `..` in it");
+            continue;
         }
+        given.push(dir);
     }
-    // A link on the way to `dir` whose own folder is in a write folder other
-    // than where the link leads.
+    // The folders there now, for the planted link test.
+    let made: Vec<std::path::PathBuf> = given
+        .iter()
+        .filter_map(|dir| canonical(dir).filter(|dir| dir.is_dir()))
+        .collect();
     let planted = |dir: &std::path::Path| {
         dir.ancestors().any(|step| {
             is_link(step)
                 && step.parent().and_then(canonical).is_some_and(|parent| {
                     let target = canonical(step);
-                    all.iter()
+                    made.iter()
                         .any(|outer| Some(outer) != target.as_ref() && parent.starts_with(outer))
                 })
         })
     };
-    let mut resolved: Vec<std::path::PathBuf> = Vec::new();
-    for dir in dirs {
-        let Some(real) = canonical(dir).filter(|dir| dir.is_dir()) else {
-            continue;
-        };
+    // (path, whether it exists now)
+    let mut real: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    for dir in &given {
         if planted(dir) {
-            eprintln!(
-                "reagent: the sandbox leaves out {}: a link inside a write folder leads to it",
-                dir.display()
-            );
-        } else if !resolved.contains(&real) {
-            resolved.push(real);
+            skip(dir, "a link inside a write folder leads to it");
+            continue;
+        }
+        let path = match canonical(dir) {
+            Some(path) if path.is_dir() => (path, true),
+            Some(_) => {
+                skip(dir, "it is not a folder");
+                continue;
+            }
+            None => match later(dir) {
+                Some(path) => (path, false),
+                None => {
+                    skip(dir, "a link leads to it");
+                    continue;
+                }
+            },
+        };
+        if !real.iter().any(|(seen, _)| *seen == path.0) {
+            real.push(path);
         }
     }
+    // `/dev` is writable in every sandbox, so a folder in it is covered too.
+    let dev = std::path::Path::new("/dev");
     let inside = |path: &std::path::Path| {
-        resolved
-            .iter()
-            .any(|outer| outer.as_path() != path && path.starts_with(outer))
+        path.starts_with(dev)
+            || real
+                .iter()
+                .any(|(outer, _)| outer.as_path() != path && path.starts_with(outer))
     };
     let mut flags = Vec::new();
-    for dir in &resolved {
-        if !inside(dir) {
-            flags.push("--write-resolved".to_string());
-            flags.push(dir.to_string_lossy().into_owned());
-        }
-    }
-    for dir in dirs {
-        if canonical(dir).is_some_and(|dir| dir.is_dir()) || planted(dir) {
+    for (path, exists) in &real {
+        if inside(path) {
             continue;
         }
-        // A folder made later inside a write folder is covered by it.
-        let nearest = dir.ancestors().skip(1).find_map(canonical);
-        if nearest.is_some_and(|parent| resolved.iter().any(|outer| parent.starts_with(outer))) {
-            continue;
-        }
-        flags.push("--write".to_string());
-        flags.push(dir.to_string_lossy().into_owned());
+        flags.push(
+            if *exists {
+                "--write-resolved"
+            } else {
+                "--write"
+            }
+            .to_string(),
+        );
+        flags.push(path.to_string_lossy().into_owned());
     }
     flags
+}
+
+/// The path a missing folder `dir` gets once it is made: the canonical path of
+/// its nearest parent that exists, then the rest. None when a part of the rest
+/// is there as something other than a folder, such as a dangling link.
+fn later(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = dir;
+    loop {
+        if lstat_exists(at) {
+            return None;
+        }
+        rest.push(at.file_name()?);
+        at = at.parent()?;
+        if let Some(base) = canonical(at) {
+            let mut path = base;
+            path.extend(rest.iter().rev());
+            return Some(path);
+        }
+    }
+}
+
+/// Whether something, a dangling link included, is at `path`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "once per run, before the tools start"
+)]
+fn lstat_exists(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
 /// Whether `path` itself is a symbolic link.
@@ -2747,6 +2801,7 @@ fn is_link(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+/// `path` as the file system resolves it, or none when it is not there.
 #[expect(
     clippy::disallowed_methods,
     reason = "once per run, before the tools start"
@@ -3128,14 +3183,17 @@ mod tests {
         tokio::fs::create_dir_all(&apart).await.expect("make apart");
         let later = outer.join("later");
         let missing_apart = root.join("nowhere/deep");
-        let flags = write_args(&[
-            inner.clone(),
-            outer.clone(),
-            apart.clone(),
-            outer.clone(),
-            later,
-            missing_apart.clone(),
-        ]);
+        let flags = write_args(
+            &root,
+            &[
+                inner.clone(),
+                outer.clone(),
+                apart.clone(),
+                outer.clone(),
+                later,
+                missing_apart.clone(),
+            ],
+        );
         let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
         assert_eq!(
             flags,
@@ -3170,12 +3228,15 @@ mod tests {
         tokio::fs::symlink(&real_temp, root.join("temp-link"))
             .await
             .expect("link");
-        let flags = write_args(&[
-            work.clone(),
-            work.join("tmp"),
-            work.join("tmp/missing"),
-            root.join("temp-link"),
-        ]);
+        let flags = write_args(
+            &root,
+            &[
+                work.clone(),
+                work.join("tmp"),
+                work.join("tmp/missing"),
+                root.join("temp-link"),
+            ],
+        );
         let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
         assert_eq!(
             flags,
@@ -3184,6 +3245,57 @@ mod tests {
                 text(&work),
                 "--write-resolved".to_string(),
                 text(&real_temp),
+            ]
+        );
+    }
+
+    /// Relative entries are taken from the run's folder; `..`, a dangling link,
+    /// a link to a file, a path through a link in a write folder, a missing
+    /// folder inside another missing one and a folder in `/dev` get no flag of
+    /// their own.
+    #[tokio::test]
+    async fn sandbox_write_folders_are_named_without_a_link() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = canonical(tmp.path()).expect("canonical");
+        let work = root.join("work");
+        let outside = root.join("outside");
+        for dir in [&work, &outside, &work.join("sub")] {
+            tokio::fs::create_dir_all(dir).await.expect("make folder");
+        }
+        tokio::fs::write(work.join("afile"), "x")
+            .await
+            .expect("file");
+        tokio::fs::symlink(work.join("target"), outside.join("dangling"))
+            .await
+            .expect("dangling link");
+        tokio::fs::symlink(work.join("afile"), outside.join("filelink"))
+            .await
+            .expect("file link");
+        tokio::fs::symlink(&outside, work.join("link"))
+            .await
+            .expect("link out");
+        let flags = write_args(
+            &work,
+            &[
+                work.clone(),
+                "build".into(),
+                work.join("sub/../../escape"),
+                outside.join("dangling"),
+                outside.join("filelink"),
+                work.join("link/missing"),
+                root.join("fresh/a"),
+                root.join("fresh/a/b"),
+                "/dev/shm/x".into(),
+            ],
+        );
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        assert_eq!(
+            flags,
+            vec![
+                "--write-resolved".to_string(),
+                text(&work),
+                "--write".to_string(),
+                text(&root.join("fresh/a")),
             ]
         );
     }

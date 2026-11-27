@@ -354,7 +354,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, Failure> 
         }
     }
     let mut write = std::mem::take(&mut policy.resolved_write);
-    write.extend(write_folders(&policy.write));
+    write.append(&mut policy.write);
+    let write = write_folders(write);
     // The fence comes first: on Linux the namespace it makes has to be there
     // before Landlock, and a step that fails is the no-network one.
     let net = fence(&policy);
@@ -405,16 +406,27 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, Failure> 
     Err(Failure::Unavailable(error))
 }
 
-/// The write folders that exist, canonical, since both backends match the
-/// resolved path (`/tmp` is `/private/tmp` on macOS).
+/// The write folders whose path is still their canonical path, as both
+/// backends match the resolved path (`/tmp` is `/private/tmp` on macOS) and so
+/// a link planted on the way since the run started opens nothing. A folder
+/// inside another one is left out, as the outer one covers it.
 #[expect(
     clippy::disallowed_methods,
     reason = "the helper runs before any runtime starts"
 )]
-fn write_folders(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    dirs.iter()
-        .filter_map(|dir| std::fs::canonicalize(dir).ok())
-        .filter(|dir| dir.is_dir())
+fn write_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let plain: Vec<PathBuf> = dirs
+        .into_iter()
+        .filter(|dir| std::fs::canonicalize(dir).is_ok_and(|real| real == *dir) && dir.is_dir())
+        .collect();
+    plain
+        .iter()
+        .filter(|dir| {
+            !plain
+                .iter()
+                .any(|outer| outer != *dir && dir.starts_with(outer))
+        })
+        .cloned()
         .collect()
 }
 
