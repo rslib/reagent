@@ -12,6 +12,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::process::Command;
 
+use crate::common::{Runs, gone, lines, session, text};
+
 const BIN: &str = env!("CARGO_BIN_EXE_reagent");
 
 /// A temporary home with a work folder, a config folder and a state folder.
@@ -37,19 +39,6 @@ impl Home {
 
     fn work(&self) -> PathBuf {
         self.root.path().join("work")
-    }
-
-    async fn run(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
-            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
-            .env("XDG_STATE_HOME", self.root.path().join("state"))
-            .env("REAGENT_MODELS_DEV_URL", "http://127.0.0.1:1")
-            .env_remove("REAGENT_PROFILE")
-            .args(args)
-            .current_dir(self.work())
-            .output()
-            .await
-            .expect("the binary runs")
     }
 
     /// Runs a `-p` run of `script` with `--tools +job` and `--json`.
@@ -78,45 +67,21 @@ impl Home {
         );
         output
     }
-
-    /// The text of each tool result of the run `output` printed, from its
-    /// journal: the `--json` line of a result carries no text.
-    async fn tool_results(&self, output: &Output) -> Vec<String> {
-        let id = text(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|line| line["type"] == "start")
-            .and_then(|line| line["session"].as_str().map(str::to_owned))
-            .expect("the session of the run");
-        let log = self.run(&["session", "cat", &id]).await;
-        assert!(log.status.success(), "{}", text(&log.stderr));
-        text(&log.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|line| line["role"] == "tool_result")
-            .filter_map(|line| line["content"].as_str().map(str::to_owned))
-            .collect()
-    }
 }
 
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// Whether `pid` is gone, asked with `kill -0` for a while.
-async fn gone(pid: &str) -> bool {
-    for _ in 0..200 {
-        let alive = Command::new("kill")
-            .args(["-0", pid])
+impl Runs for Home {
+    async fn run(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("XDG_STATE_HOME", self.root.path().join("state"))
+            .env("REAGENT_MODELS_DEV_URL", "http://127.0.0.1:1")
+            .env_remove("REAGENT_PROFILE")
+            .args(args)
+            .current_dir(self.work())
             .output()
             .await
-            .is_ok_and(|output| output.status.success());
-        if !alive {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+            .expect("the binary runs")
     }
-    false
 }
 
 /// The model starts a job, waits on it with `until`, and reads the line it
@@ -136,7 +101,7 @@ async fn cli_job_waits_until_a_background_line() {
             { "text": "done" }
         ]});
         let output = home.run_script(&script).await;
-        let results = home.tool_results(&output).await;
+        let results = home.tool_results(&session(&lines(&output))).await;
         assert_eq!(results.len(), 2, "{config}: {results:?}");
         assert!(
             results[0].starts_with("job 1 started (pid "),
@@ -181,5 +146,9 @@ async fn cli_job_run_end_stops_a_live_job() {
     let pid = tokio::fs::read_to_string(&pid_file)
         .await
         .expect("the job wrote its child's pid");
-    assert!(gone(pid.trim()).await, "the job's child outlived the run");
+    let pid = pid.trim().parse().expect("a pid");
+    assert!(
+        gone(pid, Duration::from_secs(2)).await,
+        "the job's child outlived the run"
+    );
 }

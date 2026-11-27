@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use reagent_agent::tool::{EffectClass, Object, Reroute, Tool, ToolOutput, parse_args};
@@ -65,7 +65,7 @@ pub struct Args<'a> {
 }
 
 /// Why a command ended.
-enum Outcome {
+pub(crate) enum Outcome {
     Exited(ExitStatus),
     WaitFailed(io::Error),
     TimedOut(u64),
@@ -252,42 +252,38 @@ impl Bash {
                 .start_job(jobs, launcher, &args.command, timeout_ms, cancel)
                 .await;
         }
-        let spawned = match launcher {
-            Some(launcher) => launch(launcher, &self.working_dir, &args.command),
-            None => spawn(&self.working_dir, &args.command),
+        let (mut child, _, group) = match self.start(launcher, &args.command) {
+            Ok(started) => started,
+            Err(output) => return Ran::plain(output),
         };
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(error) => {
-                return Ran::plain(ToolOutput::error(format!(
-                    "cannot start the command: {error}"
-                )));
-            }
-        };
-        let Some(pid) = child.id() else {
-            return Ran::plain(ToolOutput::error("cannot start the command: no process id"));
-        };
-        let mut group = GroupGuard::new(pid as i32);
-        let (outcome, mut collect, pipe_held) =
-            run_and_collect(&mut child, &mut group, timeout_ms, cancel).await;
+        let mut collect = Collect::default();
+        let Drained {
+            outcome, pipe_held, ..
+        } = drain(
+            &mut child,
+            &group,
+            &mut collect,
+            OnReap::Disarm,
+            timeout_ms,
+            Some(cancel),
+        )
+        .await;
+        collect.spill.flush().await;
 
         // The writes of this call, so a test never reads another call's count.
         #[cfg(test)]
-        self.spill_writes.store(collect.writes, Ordering::Relaxed);
+        self.spill_writes
+            .store(collect.spill.writes(), Ordering::Relaxed);
 
         let mut text = collect.view();
         let truncated = collect.total > CUT_AT;
-        let full_output_path = match (&collect.spill, truncated) {
-            (Spill::Open { path, .. }, true) => Some(path.display().to_string()),
-            _ => None,
-        };
+        let full_output_path = collect
+            .spill
+            .path()
+            .filter(|_| truncated)
+            .map(|path| path.display().to_string());
         let unavailable = match &outcome {
-            Outcome::Exited(status)
-                if status.code() == Some(UNAVAILABLE_CODE) && launcher.is_some() =>
-            {
-                text.strip_prefix(UNAVAILABLE)
-                    .map(|rest| rest.lines().next().unwrap_or_default().to_string())
-            }
+            Outcome::Exited(status) if launcher.is_some() => unavailable(*status, &text),
             _ => None,
         };
         // The summary is the last part of the text and not command output, so
@@ -329,29 +325,17 @@ impl Bash {
         if jobs.full() {
             return Ran::plain(ToolOutput::error(job::full_text()));
         }
-        let spawned = match launcher {
-            Some(launcher) => launch(
-                launcher,
-                &self.working_dir,
-                &format!("{STARTED_PRELUDE}{command}"),
-            ),
-            None => spawn(&self.working_dir, command),
+        let command = match launcher {
+            Some(_) => Cow::Owned(format!("{STARTED_PRELUDE}{command}")),
+            None => Cow::Borrowed(command),
         };
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(error) => {
-                return Ran::plain(ToolOutput::error(format!(
-                    "cannot start the command: {error}"
-                )));
-            }
+        let (mut child, pid, group) = match self.start(launcher, &command) {
+            Ok(started) => started,
+            Err(output) => return Ran::plain(output),
         };
-        let Some(pid) = child.id() else {
-            return Ran::plain(ToolOutput::error("cannot start the command: no process id"));
-        };
-        let mut group = GroupGuard::new(pid as i32);
         let early = match launcher {
             None => Vec::new(),
-            Some(_) => match handed_over(&mut child, &mut group, cancel).await {
+            Some(_) => match handed_over(&mut child, &group, cancel).await {
                 Handover::Started(early) => early,
                 Handover::Unavailable(reason) => {
                     return Ran {
@@ -371,6 +355,35 @@ impl Bash {
             Err(text) => Ran::plain(ToolOutput::error(text)),
         }
     }
+
+    /// Starts `command` as the leader of a new process group, through
+    /// `launcher` when one is given. The error is the result the model reads.
+    fn start(
+        &self,
+        launcher: Option<&Launcher>,
+        command: &str,
+    ) -> Result<(Child, u32, GroupGuard), ToolOutput> {
+        let spawned = match launcher {
+            Some(launcher) => launch(launcher, &self.working_dir, command),
+            None => spawn(&self.working_dir, command),
+        };
+        let child = spawned
+            .map_err(|error| ToolOutput::error(format!("cannot start the command: {error}")))?;
+        let pid = child
+            .id()
+            .ok_or_else(|| ToolOutput::error("cannot start the command: no process id"))?;
+        Ok((child, pid, GroupGuard::new(pid as i32)))
+    }
+}
+
+/// The reason a launcher gave for not starting: it exits with
+/// [`UNAVAILABLE_CODE`] after output that starts with [`UNAVAILABLE`].
+fn unavailable(status: ExitStatus, output: &str) -> Option<String> {
+    if status.code() != Some(UNAVAILABLE_CODE) {
+        return None;
+    }
+    let rest = output.strip_prefix(UNAVAILABLE)?;
+    Some(rest.lines().next().unwrap_or_default().to_owned())
 }
 
 /// The line a launched job's shell writes to stderr before its command.
@@ -396,7 +409,7 @@ enum Handover {
 /// until the launcher ends without it.
 async fn handed_over(
     child: &mut Child,
-    group: &mut GroupGuard,
+    group: &GroupGuard,
     cancel: &CancellationToken,
 ) -> Handover {
     let Some(mut stderr) = child.stderr.take() else {
@@ -436,14 +449,13 @@ async fn handed_over(
                     () = cancel.cancelled() => return Handover::Cancelled,
                 };
                 group.disarm();
-                let text = String::from_utf8_lossy(&seen);
-                if let Ok(status) = status
-                    && status.code() == Some(UNAVAILABLE_CODE)
-                    && let Some(rest) = text.strip_prefix(UNAVAILABLE)
-                {
-                    return Handover::Unavailable(rest.lines().next().unwrap_or_default().into());
-                }
-                return Handover::Started(seen);
+                let reason = status
+                    .ok()
+                    .and_then(|status| unavailable(status, &String::from_utf8_lossy(&seen)));
+                return match reason {
+                    Some(reason) => Handover::Unavailable(reason),
+                    None => Handover::Started(seen),
+                };
             }
         }
     }
@@ -512,44 +524,91 @@ fn configure(command: &mut Command, working_dir: &Path) {
     process_group::new_session(command);
 }
 
-/// Drains both pipes while it waits for the shell, and kills the group on
-/// timeout or cancel. Returns the outcome, the output and whether a pipe was
-/// still open when the grace time ran out.
-async fn run_and_collect(
+/// What a drain does with the process group once the shell is reaped.
+#[derive(Clone, Copy)]
+pub(crate) enum OnReap {
+    /// Leave it: a child started with `&` lives on after a normal exit.
+    Disarm,
+    /// Kill what the shell left in it, as a job ends with its shell.
+    Kill,
+}
+
+/// Where a drain puts the output of the pipes.
+pub(crate) trait Sink {
+    /// Takes one chunk. True when bytes now wait in a buffer for
+    /// [`Sink::flush`].
+    async fn push(&mut self, chunk: &[u8]) -> bool;
+    /// Writes the bytes that wait.
+    async fn flush(&mut self);
+}
+
+/// How a drain ended.
+pub(crate) struct Drained {
+    pub(crate) outcome: Outcome,
+    /// A pipe was still open when the grace time ran out.
+    pub(crate) pipe_held: bool,
+    /// The kill of [`OnReap::Kill`] found a process the shell left running.
+    pub(crate) left_running: bool,
+}
+
+/// How long output waits in a sink's buffer before a flush writes it, so a
+/// slow stream reaches its file soon and a fast one costs one write per
+/// `QUIET`, never one per chunk.
+const QUIET: Duration = Duration::from_millis(100);
+
+/// Drains both pipes into `sink` while it waits for the shell, and kills the
+/// group at `timeout_ms` or on `cancel`.
+pub(crate) async fn drain(
     child: &mut Child,
-    group: &mut GroupGuard,
+    group: &GroupGuard,
+    sink: &mut impl Sink,
+    on_reap: OnReap,
     timeout_ms: u64,
-    cancel: &CancellationToken,
-) -> (Outcome, Collect, bool) {
+    cancel: Option<&CancellationToken>,
+) -> Drained {
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     // On the heap: two 64 KB arrays would make this future too large to move.
     let mut out_buf = vec![0_u8; BUF];
     let mut err_buf = vec![0_u8; BUF];
-    let mut collect = Collect::default();
     let mut ended: Option<Outcome> = None;
     let mut reaped = false;
+    let mut left_running = false;
     let timer = sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(timer);
+    // Set from the timer, not the clock: a sink that never holds bytes
+    // costs no clock read for it.
+    let quiet = sleep_until(timer.deadline());
+    tokio::pin!(quiet);
+    let mut held = false;
 
     loop {
         if reaped && stdout.is_none() && stderr.is_none() {
             break;
         }
-        tokio::select! {
+        let chunk = tokio::select! {
             read = read_some(&mut stdout, &mut out_buf), if stdout.is_some() => match read {
-                Ok(n) if n > 0 => collect.push(&out_buf[..n]).await,
-                _ => stdout = None,
+                Ok(n) if n > 0 => Some(&out_buf[..n]),
+                _ => {
+                    stdout = None;
+                    None
+                }
             },
             read = read_some(&mut stderr, &mut err_buf), if stderr.is_some() => match read {
-                Ok(n) if n > 0 => collect.push(&err_buf[..n]).await,
-                _ => stderr = None,
+                Ok(n) if n > 0 => Some(&err_buf[..n]),
+                _ => {
+                    stderr = None;
+                    None
+                }
             },
             status = child.wait(), if !reaped => {
                 reaped = true;
-                // Background children started with `&` stay alive after a
-                // normal exit, and the reaped pid may now be reused.
-                group.disarm();
+                // Once reaped, the pid may be reused, so the group is let go
+                // or killed now, never later.
+                match on_reap {
+                    OnReap::Disarm => group.disarm(),
+                    OnReap::Kill => left_running = group.kill(),
+                }
                 if ended.is_none() {
                     ended = Some(match status {
                         Ok(status) => Outcome::Exited(status),
@@ -557,6 +616,7 @@ async fn run_and_collect(
                     });
                     timer.as_mut().reset(Instant::now() + GRACE);
                 }
+                None
             }
             () = &mut timer => {
                 if ended.is_some() {
@@ -565,19 +625,41 @@ async fn run_and_collect(
                 group.kill();
                 ended = Some(Outcome::TimedOut(timeout_ms));
                 timer.as_mut().reset(Instant::now() + GRACE);
+                None
             }
-            () = cancel.cancelled(), if ended.is_none() => {
+            () = cancelled(cancel), if ended.is_none() => {
                 group.kill();
                 ended = Some(Outcome::Cancelled);
                 timer.as_mut().reset(Instant::now() + GRACE);
+                None
             }
+            () = &mut quiet, if held => {
+                held = false;
+                sink.flush().await;
+                None
+            }
+        };
+        if let Some(chunk) = chunk
+            && sink.push(chunk).await
+            && !held
+        {
+            held = true;
+            quiet.as_mut().reset(Instant::now() + QUIET);
         }
     }
 
-    let pipe_held = stdout.is_some() || stderr.is_some();
-    collect.flush().await;
-    let outcome = ended.unwrap_or(Outcome::Cancelled);
-    (outcome, collect, pipe_held)
+    Drained {
+        outcome: ended.unwrap_or(Outcome::Cancelled),
+        pipe_held: stdout.is_some() || stderr.is_some(),
+        left_running,
+    }
+}
+
+async fn cancelled(cancel: Option<&CancellationToken>) {
+    match cancel {
+        Some(cancel) => cancel.cancelled().await,
+        None => std::future::pending().await,
+    }
 }
 
 pub(crate) async fn read_some<R>(pipe: &mut Option<R>, buf: &mut [u8]) -> io::Result<usize>
@@ -598,12 +680,9 @@ struct Collect {
     tail: Vec<u8>,
     total: u64,
     spill: Spill,
-    /// The writes that reached the spill file, so a test can show that the
-    /// buffering costs one write per `BUF` bytes.
-    #[cfg(test)]
-    writes: u64,
 }
 
+/// A spill file and the output not yet written to it.
 #[derive(Default)]
 pub(crate) enum Spill {
     #[default]
@@ -614,49 +693,155 @@ pub(crate) enum Spill {
         written: u64,
         /// Output not yet written to `file`, at most `BUF` bytes.
         buffer: Vec<u8>,
+        /// The writes that reached `file`, so a test can show that the
+        /// buffering costs one write per `BUF` bytes.
+        #[cfg(test)]
+        writes: u64,
+    },
+    /// The file is written and shut; its path and size stay for the text.
+    Closed {
+        path: PathBuf,
+        written: u64,
     },
     Failed(String),
 }
 
-impl Collect {
-    async fn push(&mut self, chunk: &[u8]) {
+impl Spill {
+    /// Adds `chunk` up to [`SPILL_CAP`] and writes whole `BUF` blocks. A
+    /// failed write turns the spill into `Failed` with its error.
+    pub(crate) async fn push(&mut self, chunk: &[u8]) {
+        let Spill::Open {
+            file,
+            written,
+            buffer,
+            #[cfg(test)]
+            writes,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let room = SPILL_CAP.saturating_sub(*written);
+        let part = &chunk[..chunk.len().min(room as usize)];
+        #[cfg(test)]
+        let held = buffer.len();
+        match buffer_spill(file, buffer, part).await {
+            Ok(()) => {
+                *written += part.len() as u64;
+                // Only a full buffer is written: that is one write.
+                #[cfg(test)]
+                {
+                    *writes += ((held + part.len()) / BUF) as u64;
+                }
+            }
+            Err(error) => *self = Spill::Failed(error.to_string()),
+        }
+    }
+
+    /// Writes what the buffer holds and waits until the file has it.
+    pub(crate) async fn flush(&mut self) {
+        let Spill::Open {
+            file,
+            buffer,
+            #[cfg(test)]
+            writes,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let mut result = Ok(());
+        if !buffer.is_empty() {
+            result = file.write_all(buffer).await;
+            buffer.clear();
+            #[cfg(test)]
+            {
+                *writes += 1;
+            }
+        }
+        if let Err(error) = result.and(file.flush().await) {
+            *self = Spill::Failed(error.to_string());
+        }
+    }
+
+    /// Flushes, then shuts the file and keeps its path and size.
+    pub(crate) async fn close(&mut self) {
+        self.flush().await;
+        if let Spill::Open { path, written, .. } = self {
+            *self = Spill::Closed {
+                path: std::mem::take(path),
+                written: *written,
+            };
+        }
+    }
+
+    /// Whether bytes wait in the buffer.
+    pub(crate) fn holds(&self) -> bool {
+        matches!(self, Spill::Open { buffer, .. } if !buffer.is_empty())
+    }
+
+    /// The file's path, when it opened and no write failed.
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Spill::Open { path, .. } | Spill::Closed { path, .. } => Some(path),
+            Spill::None | Spill::Failed(_) => None,
+        }
+    }
+
+    /// Where the full output of `total` bytes is, for the text: `None` when
+    /// no spill was tried.
+    pub(crate) fn place(&self, total: u64) -> Option<String> {
+        match self {
+            Spill::Open { path, written, .. } | Spill::Closed { path, written }
+                if *written < total =>
+            {
+                Some(format!(
+                    "the first {written} bytes are in {}",
+                    path.display()
+                ))
+            }
+            Spill::Open { path, .. } | Spill::Closed { path, .. } => {
+                Some(format!("full output in {}", path.display()))
+            }
+            Spill::Failed(error) => Some(format!("cannot save the full output: {error}")),
+            Spill::None => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn writes(&self) -> u64 {
+        match self {
+            Spill::Open { writes, .. } => *writes,
+            _ => 0,
+        }
+    }
+}
+
+impl Sink for Collect {
+    /// Always false: the call flushes once, after the drain.
+    async fn push(&mut self, chunk: &[u8]) -> bool {
         let before = self.total;
         self.total += chunk.len() as u64;
         if before <= CUT_AT && self.total > CUT_AT {
             let prefix = self.whole(before);
             self.spill = open_spill(&prefix).await;
         }
-        if let Spill::Open {
-            file,
-            written,
-            buffer,
-            ..
-        } = &mut self.spill
-        {
-            let room = SPILL_CAP.saturating_sub(*written);
-            let part = &chunk[..chunk.len().min(room as usize)];
-            #[cfg(test)]
-            let held = buffer.len();
-            match buffer_spill(file, buffer, part).await {
-                Ok(()) => {
-                    *written += part.len() as u64;
-                    // Only a full buffer is written: that is one write.
-                    #[cfg(test)]
-                    {
-                        self.writes += ((held + part.len()) / BUF) as u64;
-                    }
-                }
-                Err(error) => self.spill = Spill::Failed(error.to_string()),
-            }
-        }
+        self.spill.push(chunk).await;
 
         if self.head.len() < CAP {
             let take = chunk.len().min(CAP - self.head.len());
             self.head.extend_from_slice(&chunk[..take]);
         }
         push_tail(&mut self.tail, chunk, CAP);
+        false
     }
 
+    async fn flush(&mut self) {
+        self.spill.flush().await;
+    }
+}
+
+impl Collect {
     /// The first `total` bytes of the stream, in one buffer of the size it
     /// needs. Valid only while `total <= CUT_AT`, when the head and the tail
     /// cover every byte.
@@ -674,20 +859,6 @@ impl Collect {
         (self.head.len() + self.tail.len())
             .saturating_sub(total as usize)
             .min(self.tail.len())
-    }
-
-    async fn flush(&mut self) {
-        if let Spill::Open { file, buffer, .. } = &mut self.spill {
-            if !buffer.is_empty() {
-                let _ = file.write_all(buffer).await;
-                buffer.clear();
-                #[cfg(test)]
-                {
-                    self.writes += 1;
-                }
-            }
-            let _ = file.flush().await;
-        }
     }
 
     /// The model-facing text: the whole output when small, else the head and
@@ -710,21 +881,9 @@ impl Collect {
             };
         }
         let total = self.total;
-        let note = match &self.spill {
-            Spill::Open { path, written, .. } if *written < total => format!(
-                "[output cut: {total} bytes; the first {written} bytes are in {}]",
-                path.display()
-            ),
-            Spill::Open { path, .. } => {
-                format!(
-                    "[output cut: {total} bytes; full output in {}]",
-                    path.display()
-                )
-            }
-            Spill::Failed(error) => {
-                format!("[output cut: {total} bytes; cannot save the full output: {error}]")
-            }
-            Spill::None => format!("[output cut: {total} bytes]"),
+        let note = match self.spill.place(total) {
+            Some(place) => format!("[output cut: {total} bytes; {place}]"),
+            None => format!("[output cut: {total} bytes]"),
         };
         let head = head_text(&self.head);
         // The tail may hold up to 2 * CAP bytes between drains; show CAP.
@@ -810,6 +969,8 @@ async fn open_spill_in(folder: &Path, next: &AtomicU64, prefix: &[u8]) -> Spill 
             path,
             written: prefix.len() as u64,
             buffer,
+            #[cfg(test)]
+            writes: 0,
         },
         Err(error) => Spill::Failed(error.to_string()),
     }
@@ -818,7 +979,7 @@ async fn open_spill_in(folder: &Path, next: &AtomicU64, prefix: &[u8]) -> Spill 
 /// Adds `bytes` to the spill buffer and writes it to the file in `BUF` blocks,
 /// so the file costs one write per `BUF` bytes whatever sizes the pipes hand
 /// over.
-pub(crate) async fn buffer_spill(
+async fn buffer_spill(
     file: &mut tokio::fs::File,
     buffer: &mut Vec<u8>,
     mut bytes: &[u8],
@@ -864,17 +1025,22 @@ pub(crate) fn tail_text(bytes: &[u8]) -> Cow<'_, str> {
 /// The name of this tool.
 pub const NAME: &str = "bash";
 
+/// The part of the description that both specs share.
+const ABOUT: &str = concat!(
+    "Run a shell command with `bash -c` in the working directory. ",
+    "stdout and stderr are merged. Stdin is empty. ",
+    "Output over 16 KB keeps the first and last 8 KB and saves the full output to a file. "
+);
+
 /// Builds the tool's spec.
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME.into(),
-        description: concat!(
-            "Run a shell command with `bash -c` in the working directory. ",
-            "stdout and stderr are merged. Stdin is empty. ",
-            "Output over 16 KB keeps the first and last 8 KB and saves the full output to a file. ",
-            "Start a long-running server in the background with its output redirected to a file."
-        )
-        .into(),
+        description: [
+            ABOUT,
+            "Start a long-running server in the background with its output redirected to a file.",
+        ]
+        .concat(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
@@ -887,22 +1053,27 @@ pub fn spec() -> ToolSpec {
 }
 
 /// Builds the spec of a `bash` whose session has the `job` tool: [`spec`]
-/// with `background` and the longer timeout of a job.
+/// with `background`, the longer timeout of a job and a server started as a
+/// job in place of one started with `&`.
 pub fn spec_with_jobs() -> ToolSpec {
-    let mut spec = spec();
-    spec.description.push_str(
-        " With `background` it starts a job and returns its id; wait with `job`, not sleep.",
-    );
-    spec.input_schema = serde_json::json!({
-        "type": "object",
-        "properties": {
-            "command": { "type": "string", "description": "The shell command to run." },
-            "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 7200000, "description": "Timeout in milliseconds; default 120000, max 600000; a job's life: default 1800000." },
-            "background": { "type": "boolean" }
-        },
-        "required": ["command"]
-    });
-    spec
+    ToolSpec {
+        name: NAME.into(),
+        description: [
+            ABOUT,
+            "With `background` it starts a job and returns its id; wait with `job`, not sleep. ",
+            "Start a server as the command of its own job, not with `&`.",
+        ]
+        .concat(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "The shell command to run." },
+                "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 7200000, "description": "Timeout in milliseconds; default 120000, max 600000. A job's life: default 1800000, max 7200000." },
+                "background": { "type": "boolean" }
+            },
+            "required": ["command"]
+        }),
+    }
 }
 
 impl Tool for Bash {
@@ -1012,26 +1183,7 @@ mod tests {
         &rest[..rest.find(']').expect("no closing bracket")]
     }
 
-    async fn wait_until_gone(pid: i32) -> bool {
-        for _ in 0..100 {
-            if !process_group::alive(pid) {
-                return true;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-        false
-    }
-
-    async fn read_pids(tmp: &tempfile::TempDir) -> Vec<i32> {
-        let text = tokio::fs::read_to_string(tmp.path().join("pids"))
-            .await
-            .unwrap_or_default();
-        text.lines()
-            .filter_map(|line| line.trim().parse().ok())
-            .collect()
-    }
-
-    use crate::process_group;
+    use crate::process_group::{self, gone, pids};
 
     #[tokio::test]
     async fn runs_a_command_and_reports_the_exit_code() {
@@ -1110,13 +1262,10 @@ mod tests {
         let output = run(&tmp, &args).await;
         let text = output.content.as_ref();
         assert!(text.contains("timed out after 400 ms"), "{text}");
-        let pids = read_pids(&tmp).await;
+        let pids = pids(tmp.path()).await;
         assert_eq!(pids.len(), 2, "grandchild pids not recorded");
         for pid in pids {
-            assert!(
-                wait_until_gone(pid).await,
-                "grandchild {pid} survived the timeout"
-            );
+            assert!(gone(pid).await, "grandchild {pid} survived the timeout");
         }
     }
 
@@ -1160,22 +1309,11 @@ mod tests {
         // loaded machine cannot drop it before the shell has started.
         let pids = tokio::select! {
             _ = &mut call => panic!("the call ended before the drop"),
-            pids = async {
-                loop {
-                    let pids = read_pids(&tmp).await;
-                    if !pids.is_empty() {
-                        break pids;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            } => pids,
+            pids = pids(tmp.path()) => pids,
         };
         drop(call);
         assert_eq!(pids.len(), 1, "grandchild pid not recorded");
-        assert!(
-            wait_until_gone(pids[0]).await,
-            "grandchild survived the drop"
-        );
+        assert!(gone(pids[0]).await, "grandchild survived the drop");
     }
 
     #[tokio::test]
@@ -1206,7 +1344,7 @@ mod tests {
         )
         .await;
         assert_eq!(output.content.as_ref(), "exit code: 0");
-        let pids = read_pids(&tmp).await;
+        let pids = pids(tmp.path()).await;
         assert_eq!(pids.len(), 1);
         assert!(
             process_group::alive(pids[0]),
@@ -1661,15 +1799,54 @@ mod tests {
         let bash = tool(&tmp).with_jobs(Arc::new(JobTable::new()));
         let spec = bash.spec();
         assert_eq!(spec, &spec_with_jobs());
-        assert!(spec.description.starts_with(&super::spec().description));
+        let plain = super::spec().description;
+        let server =
+            "Start a long-running server in the background with its output redirected to a file.";
+        let shared = plain
+            .strip_suffix(server)
+            .expect("the trunk server sentence");
+        assert!(spec.description.starts_with(shared), "{}", spec.description);
+        assert!(!spec.description.contains(server), "{}", spec.description);
+        assert!(
+            spec.description.contains("server") && spec.description.contains("not with `&`"),
+            "{}",
+            spec.description
+        );
         assert_eq!(
             spec.input_schema["properties"]["background"]["type"],
             "boolean"
         );
-        assert_eq!(
-            spec.input_schema["properties"]["timeout_ms"]["maximum"],
-            7_200_000
+        let timeout = &spec.input_schema["properties"]["timeout_ms"];
+        assert_eq!(timeout["maximum"], 7_200_000);
+        let about = timeout["description"].as_str().unwrap();
+        assert!(
+            about.contains("max 600000") && about.contains("max 7200000"),
+            "{about}"
         );
+    }
+
+    /// A write that fails keeps its error for the text, and the spill writes
+    /// nothing more. The file reports a failed write at the next flush.
+    #[tokio::test]
+    async fn a_failed_spill_write_keeps_its_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("spill.log");
+        tokio::fs::write(&path, b"").await.unwrap();
+        let mut spill = Spill::Open {
+            file: tokio::fs::File::open(&path).await.unwrap(),
+            path,
+            written: 0,
+            buffer: Vec::with_capacity(BUF),
+            writes: 0,
+        };
+        spill.push(&vec![b'x'; BUF]).await;
+        spill.flush().await;
+        let Spill::Failed(error) = &spill else {
+            panic!("a write to a read-only file did not fail");
+        };
+        assert!(!error.is_empty());
+        spill.push(b"more").await;
+        assert!(matches!(spill, Spill::Failed(_)));
     }
 
     /// Without the job tool `background` is no argument of the spec, so a

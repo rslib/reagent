@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
+use crate::common::{alive, gone};
+
 const BIN: &str = env!("CARGO_BIN_EXE_reagent");
 
 /// How long the test waits for the server to write its pid.
@@ -140,27 +142,4 @@ async fn wait_for_pid(path: &Path) -> u32 {
         );
         tokio::time::sleep(POLL).await;
     }
-}
-
-/// Whether the process `pid` is still there.
-async fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|status| status.success())
-}
-
-/// Whether the process `pid` is gone before `limit` runs out.
-async fn gone(pid: u32, limit: Duration) -> bool {
-    let began = Instant::now();
-    while began.elapsed() < limit {
-        if !alive(pid).await {
-            return true;
-        }
-        tokio::time::sleep(POLL).await;
-    }
-    !alive(pid).await
 }

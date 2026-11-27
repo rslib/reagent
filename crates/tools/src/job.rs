@@ -3,23 +3,20 @@
 
 use std::borrow::Cow;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
-use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use regex_lite::Regex;
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 use tokio::sync::Notify;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use reagent_agent::tool::{Tool, ToolOutput, parse_args};
 use reagent_ai::ToolSpec;
 
-use crate::bash::{self, BUF, CAP, GRACE, SPILL_CAP, Spill};
+use crate::bash::{self, CAP, Drained, OnReap, Outcome, Sink, Spill};
 use crate::process_group::GroupGuard;
 
 /// The name of this tool.
@@ -69,7 +66,8 @@ impl JobTable {
     }
 
     /// Whether the table holds any job, running or ended.
-    pub fn any(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn any(&self) -> bool {
         !self.lock().is_empty()
     }
 
@@ -92,19 +90,11 @@ impl JobTable {
         if self.full() {
             return Err(full_text());
         }
-        let (writer, path) = match bash::open_spill(&[]).await {
-            Spill::Open {
-                file, path, buffer, ..
-            } => (
-                Writer {
-                    file: Some(file),
-                    buffer,
-                    written: 0,
-                },
-                Ok(path),
-            ),
-            Spill::Failed(error) => (Writer::default(), Err(error)),
-            Spill::None => (Writer::default(), Err("no spill file".into())),
+        let spill = bash::open_spill(&[]).await;
+        let output = match (&spill, spill.path()) {
+            (_, Some(path)) => path.display().to_string(),
+            (Spill::Failed(error), None) => format!("not saved ({error})"),
+            (_, None) => "not saved".into(),
         };
         let job = {
             let mut jobs = self.lock();
@@ -114,24 +104,14 @@ impl JobTable {
             let job = Arc::new(Job {
                 id: jobs.len() as u32 + 1,
                 started: Instant::now(),
-                path,
-                state: Mutex::new(State::new(group)),
-                spill: tokio::sync::Mutex::new(writer),
+                group,
+                state: Mutex::new(State::default()),
+                spill: tokio::sync::Mutex::new(spill),
             });
             jobs.push(Arc::clone(&job));
             job
         };
-        let text = match &job.path {
-            Ok(path) => format!(
-                "job {} started (pid {pid}). output: {}",
-                job.id,
-                path.display()
-            ),
-            Err(error) => format!(
-                "job {} started (pid {pid}). output: not saved ({error})",
-                job.id
-            ),
-        };
+        let text = format!("job {} started (pid {pid}). output: {output}", job.id);
         tokio::spawn(pump(
             child,
             Arc::clone(&job),
@@ -177,40 +157,57 @@ impl JobTable {
         }
     }
 
-    /// The jobs a call with `id` waits on: that one, else every running job,
-    /// else the oldest job whose end no result has shown, else the newest.
+    /// The jobs a call with `id` waits on: that one, else every job that runs
+    /// or whose end no result has shown, else the newest.
     fn targets(&self, id: Option<u32>) -> Result<Vec<Arc<Job>>, String> {
         let jobs = self.lock();
         if let Some(id) = id {
-            return match (id as usize).checked_sub(1).and_then(|at| jobs.get(at)) {
-                Some(job) => Ok(vec![Arc::clone(job)]),
-                None => Err(format!("unknown job {id} (the session restarted)")),
-            };
+            return (id as usize)
+                .checked_sub(1)
+                .and_then(|at| jobs.get(at))
+                .map(|job| vec![Arc::clone(job)])
+                .ok_or_else(|| format!("unknown job {id}"));
         }
-        let live: Vec<Arc<Job>> = jobs.iter().filter(|job| job.running()).cloned().collect();
-        if !live.is_empty() {
-            return Ok(live);
+        let open: Vec<Arc<Job>> = jobs.iter().filter(|job| job.open()).cloned().collect();
+        if !open.is_empty() {
+            return Ok(open);
         }
-        jobs.iter()
-            .find(|job| !job.lock().end_shown)
-            .or_else(|| jobs.last())
+        jobs.last()
             .map(|job| vec![Arc::clone(job)])
             .ok_or_else(|| "no job has started; start one with bash and background".into())
     }
 
-    /// Jobs that run, other than `id`.
-    fn others(&self, id: u32) -> usize {
-        self.lock()
+    /// The line on the jobs a result did not show: those that run and those
+    /// whose end no result has shown.
+    fn others(&self, shown: &[&Arc<Job>]) -> Option<String> {
+        let (mut running, mut ended) = (0, 0);
+        for job in self
+            .lock()
             .iter()
-            .filter(|job| job.id != id && job.running())
-            .count()
+            .filter(|job| !shown.iter().any(|other| other.id == job.id))
+        {
+            let state = job.lock();
+            if state.end.is_none() {
+                running += 1;
+            } else if !state.end_shown {
+                ended += 1;
+            }
+        }
+        match (running, ended) {
+            (0, 0) => None,
+            (running, 0) => Some(format!("other jobs: {running} running")),
+            (0, ended) => Some(format!("other jobs: {ended} ended (not shown yet)")),
+            (running, ended) => Some(format!(
+                "other jobs: {running} running, {ended} ended (not shown yet)"
+            )),
+        }
     }
 }
 
 impl Drop for JobTable {
     fn drop(&mut self) {
         for job in self.lock().iter() {
-            job.lock().group.kill();
+            job.group.kill();
         }
     }
 }
@@ -228,13 +225,15 @@ pub(crate) fn full_text() -> String {
 struct Job {
     id: u32,
     started: Instant,
-    /// The spill file that holds the whole output, or why it could not open.
-    path: Result<PathBuf, String>,
+    /// Shared by the pump, a kill and the table's drop.
+    group: GroupGuard,
     state: Mutex<State>,
-    /// The spill writer, shared so a `job` call can flush what the pump holds.
-    spill: tokio::sync::Mutex<Writer>,
+    /// The spill file that holds the whole output, shared so a `job` call can
+    /// flush what the pump holds.
+    spill: tokio::sync::Mutex<Spill>,
 }
 
+#[derive(Default)]
 struct State {
     /// The last `CAP` to `2 * CAP` bytes of output.
     ring: Vec<u8>,
@@ -243,7 +242,6 @@ struct State {
     shown: u64,
     end: Option<End>,
     end_shown: bool,
-    group: GroupGuard,
     stop: Option<Stop>,
     /// The pattern a waiting call looks for in new lines, and whether a line
     /// matched since it was set.
@@ -251,23 +249,6 @@ struct State {
     matched: bool,
     /// The partial last line, for a match split across reads.
     carry: Vec<u8>,
-}
-
-impl State {
-    fn new(group: GroupGuard) -> Self {
-        Self {
-            ring: Vec::new(),
-            total: 0,
-            shown: 0,
-            end: None,
-            end_shown: false,
-            group,
-            stop: None,
-            until: None,
-            matched: false,
-            carry: Vec::new(),
-        }
-    }
 }
 
 /// Who stopped a job.
@@ -278,49 +259,10 @@ enum Stop {
 }
 
 struct End {
-    how: How,
+    outcome: Outcome,
+    /// The shell ended and its group still held processes, now killed.
+    left_running: bool,
     after: Duration,
-}
-
-enum How {
-    Exited(ExitStatus),
-    WaitFailed(String),
-    TimedOut(u64),
-}
-
-#[derive(Default)]
-struct Writer {
-    file: Option<tokio::fs::File>,
-    /// Output not yet written, at most `BUF` bytes.
-    buffer: Vec<u8>,
-    written: u64,
-}
-
-impl Writer {
-    async fn push(&mut self, chunk: &[u8]) {
-        let Some(file) = &mut self.file else {
-            return;
-        };
-        let room = SPILL_CAP.saturating_sub(self.written);
-        let part = &chunk[..chunk.len().min(room as usize)];
-        if part.is_empty() {
-            return;
-        }
-        match bash::buffer_spill(file, &mut self.buffer, part).await {
-            Ok(()) => self.written += part.len() as u64,
-            Err(_) => self.file = None,
-        }
-    }
-
-    async fn flush(&mut self) {
-        if let Some(file) = &mut self.file {
-            if !self.buffer.is_empty() {
-                let _ = file.write_all(&self.buffer).await;
-                self.buffer.clear();
-            }
-            let _ = file.flush().await;
-        }
-    }
 }
 
 /// Why a `job` call returned while its job still runs.
@@ -342,44 +284,41 @@ impl Job {
         self.lock().end.is_none()
     }
 
+    /// Whether the job runs or its end is still to show.
+    fn open(&self) -> bool {
+        let state = self.lock();
+        state.end.is_none() || !state.end_shown
+    }
+
     fn stop(&self, stop: Stop) {
         let mut state = self.lock();
         if state.end.is_none() {
             state.stop.get_or_insert(stop);
-            state.group.kill();
+            self.group.kill();
         }
     }
 
-    /// Takes one chunk of output: the ring, the `until` match and the spill.
-    async fn push(&self, chunk: &[u8], changed: &Notify) {
+    /// Takes one chunk of output into the ring and the `until` match.
+    fn take(&self, chunk: &[u8], changed: &Notify) {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        state.total += chunk.len() as u64;
+        bash::push_tail(&mut state.ring, chunk, CAP);
+        if let Some(until) = &state.until
+            && !state.matched
+            && scan_lines(until, &mut state.carry, chunk)
         {
-            let mut guard = self.lock();
-            let state = &mut *guard;
-            state.total += chunk.len() as u64;
-            bash::push_tail(&mut state.ring, chunk, CAP);
-            if let Some(until) = &state.until
-                && !state.matched
-                && scan_lines(until, &mut state.carry, chunk)
-            {
-                state.matched = true;
-                changed.notify_waiters();
-            }
+            state.matched = true;
+            changed.notify_waiters();
         }
-        self.spill.lock().await.push(chunk).await;
     }
 
-    /// Records the end once the output is drained and the spill is closed.
-    async fn finish(&self, how: How) {
-        {
-            let mut writer = self.spill.lock().await;
-            writer.flush().await;
-            *writer = Writer {
-                written: writer.written,
-                ..Writer::default()
-            };
-        }
+    /// Records the end once the output is drained and the spill is shut.
+    async fn finish(&self, drained: Drained) {
+        self.spill.lock().await.close().await;
         self.lock().end = Some(End {
-            how,
+            outcome: drained.outcome,
+            left_running: drained.left_running,
             after: self.started.elapsed(),
         });
     }
@@ -415,23 +354,24 @@ impl Job {
         }
     }
 
-    /// The result text: the state, the new output since the last result and
-    /// the other jobs that run.
-    async fn report(&self, why: Why, others: usize) -> String {
-        let written = {
-            let mut writer = self.spill.lock().await;
-            writer.flush().await;
-            writer.written
-        };
+    /// The result text: the state and the new output since the last result.
+    async fn report(&self, why: Why) -> String {
+        let mut spill = self.spill.lock().await;
+        spill.flush().await;
         let mut state = self.lock();
         let new = state.total - state.shown;
         let shown = (new as usize).min(SHOWN).min(state.ring.len());
         let header = match &state.end {
             Some(end) => format!(
-                "job {}: {} after {}",
+                "job {}: {} after {}{}",
                 self.id,
-                end_text(&end.how, state.stop),
-                seconds(end.after)
+                end_text(&end.outcome, state.stop),
+                seconds(end.after),
+                if end.left_running {
+                    "; killed the processes it left running"
+                } else {
+                    ""
+                }
             ),
             None => {
                 let prefix = match why {
@@ -451,29 +391,18 @@ impl Job {
         out.push_str(&header);
         out.push('\n');
         if new > shown as u64 {
-            let place = match &self.path {
-                Ok(path) if written < state.total => {
-                    format!("the first {written} bytes are in {}", path.display())
-                }
-                Ok(path) => format!("all output is in {}", path.display()),
-                Err(error) => format!("the output was not saved: {error}"),
-            };
-            out.push_str(&format!(
-                "[new output: {new} bytes, the last {shown} below; {place}]\n"
-            ));
+            out.push_str(&format!("[new output: {new} bytes, the last {shown} below"));
+            if let Some(place) = spill.place(state.total) {
+                out.push_str("; ");
+                out.push_str(&place);
+            }
+            out.push_str("]\n");
         }
         if new == 0 {
-            out.push_str("[no new output]\n");
+            out.push_str("[no new output]");
         } else {
-            out.push_str(&text);
-            if !text.ends_with('\n') {
-                out.push('\n');
-            }
+            out.push_str(text.strip_suffix('\n').unwrap_or(&text));
         }
-        if others > 0 {
-            out.push_str(&format!("other jobs: {others} running\n"));
-        }
-        out.pop();
         state.shown = state.total;
         if state.end.is_some() {
             state.end_shown = true;
@@ -483,16 +412,16 @@ impl Job {
     }
 }
 
-fn end_text(how: &How, stop: Option<Stop>) -> String {
-    match (how, stop) {
-        (How::TimedOut(ms), _) => format!("killed at its life cap of {ms} ms"),
-        (How::WaitFailed(error), _) => format!("cannot wait for the job: {error}"),
-        (How::Exited(status), _) if status.code().is_some() => {
+fn end_text(outcome: &Outcome, stop: Option<Stop>) -> String {
+    match (outcome, stop) {
+        (Outcome::TimedOut(ms), _) => format!("killed at its life cap of {ms} ms"),
+        (Outcome::WaitFailed(error), _) => format!("cannot wait for the job: {error}"),
+        (Outcome::Exited(status), _) if status.code().is_some() => {
             format!("exit code {}", status.code().unwrap_or_default())
         }
-        (How::Exited(_), Some(Stop::Kill)) => "killed".into(),
-        (How::Exited(_), Some(Stop::RunEnd)) => "stopped at run end".into(),
-        (How::Exited(status), None) => match status.signal() {
+        (Outcome::Exited(_), Some(Stop::RunEnd)) => "stopped at run end".into(),
+        (Outcome::Exited(_), Some(Stop::Kill)) | (Outcome::Cancelled, _) => "killed".into(),
+        (Outcome::Exited(status), None) => match status.signal() {
             Some(signal) => format!("killed by signal {signal}"),
             None => "exit code unknown".into(),
         },
@@ -531,60 +460,47 @@ fn line_matches(until: &Regex, line: &[u8]) -> bool {
     until.is_match(&String::from_utf8_lossy(line))
 }
 
-/// Reads the job's pipes until both close after its shell ends, and kills
-/// the group at its life cap.
+/// A job's side of a drain: the ring, the `until` match and the spill.
+struct Pump<'a> {
+    job: &'a Job,
+    changed: &'a Notify,
+}
+
+impl Sink for Pump<'_> {
+    async fn push(&mut self, chunk: &[u8]) -> bool {
+        self.job.take(chunk, self.changed);
+        let mut spill = self.job.spill.lock().await;
+        spill.push(chunk).await;
+        spill.holds()
+    }
+
+    async fn flush(&mut self) {
+        self.job.spill.lock().await.flush().await;
+    }
+}
+
+/// Reads the job's pipes until both close after its shell ends, kills what
+/// the shell left in its group, and kills the group at its life cap.
 async fn pump(mut child: Child, job: Arc<Job>, changed: Arc<Notify>, early: Vec<u8>, life_ms: u64) {
+    let mut sink = Pump {
+        job: &job,
+        changed: &changed,
+    };
     if !early.is_empty() {
-        job.push(&early, &changed).await;
+        sink.push(&early).await;
+        sink.flush().await;
     }
     drop(early);
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    // On the heap: two 64 KB arrays would make this future too large to move.
-    let mut out_buf = vec![0_u8; BUF];
-    let mut err_buf = vec![0_u8; BUF];
-    let mut how: Option<How> = None;
-    let mut reaped = false;
-    let timer = sleep(Duration::from_millis(life_ms));
-    tokio::pin!(timer);
-    loop {
-        if reaped && stdout.is_none() && stderr.is_none() {
-            break;
-        }
-        tokio::select! {
-            read = bash::read_some(&mut stdout, &mut out_buf), if stdout.is_some() => match read {
-                Ok(n) if n > 0 => job.push(&out_buf[..n], &changed).await,
-                _ => stdout = None,
-            },
-            read = bash::read_some(&mut stderr, &mut err_buf), if stderr.is_some() => match read {
-                Ok(n) if n > 0 => job.push(&err_buf[..n], &changed).await,
-                _ => stderr = None,
-            },
-            status = child.wait(), if !reaped => {
-                reaped = true;
-                // A job ends with its shell, so what the shell left in its
-                // group stops now. Later the reaped id may name an unrelated
-                // group, so no kill waits for run end.
-                job.lock().group.kill();
-                if how.is_none() {
-                    how = Some(match status {
-                        Ok(status) => How::Exited(status),
-                        Err(error) => How::WaitFailed(error.to_string()),
-                    });
-                    timer.as_mut().reset(Instant::now() + GRACE);
-                }
-            }
-            () = &mut timer => {
-                if how.is_some() {
-                    break;
-                }
-                job.lock().group.kill();
-                how = Some(How::TimedOut(life_ms));
-                timer.as_mut().reset(Instant::now() + GRACE);
-            }
-        }
-    }
-    job.finish(how.unwrap_or(How::TimedOut(life_ms))).await;
+    let drained = bash::drain(
+        &mut child,
+        &job.group,
+        &mut sink,
+        OnReap::Kill,
+        life_ms,
+        None,
+    )
+    .await;
+    job.finish(drained).await;
     changed.notify_waiters();
 }
 
@@ -634,31 +550,49 @@ impl JobTool {
             let job = &targets[0];
             job.stop(Stop::Kill);
             self.table.wait_end(job, Instant::now() + STOP_WAIT).await;
-            return ToolOutput::ok(job.report(Why::Now, self.table.others(job.id)).await);
+            return ToolOutput::ok(self.reports(&[(job, Why::Now)]).await);
         }
         let wait = Duration::from_secs(args.wait_s.unwrap_or(DEFAULT_WAIT_S).min(MAX_WAIT_S));
         let _watching = until.as_ref().map(|until| Watching::new(&targets, until));
         let deadline = Instant::now() + wait;
-        let (job, why) = loop {
+        let found = loop {
             let notified = self.table.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(found) = targets
+            let settled: Vec<(&Arc<Job>, Why)> = targets
                 .iter()
-                .find_map(|job| job.settled().map(|why| (job, why)))
-            {
-                break found;
+                .filter_map(|job| job.settled().map(|why| (job, why)))
+                .collect();
+            if !settled.is_empty() {
+                break settled;
             }
             if wait.is_zero() {
-                break (&targets[0], Why::Now);
+                break vec![(&targets[0], Why::Now)];
             }
             tokio::select! {
                 () = &mut notified => {}
-                () = sleep_until(deadline) => break (&targets[0], Why::WaitEnded),
-                () = cancel.cancelled() => break (&targets[0], Why::Now),
+                () = sleep_until(deadline) => break vec![(&targets[0], Why::WaitEnded)],
+                () = cancel.cancelled() => break vec![(&targets[0], Why::Now)],
             }
         };
-        ToolOutput::ok(job.report(why, self.table.others(job.id)).await)
+        ToolOutput::ok(self.reports(&found).await)
+    }
+
+    /// The reports of `found`, then the line on the other jobs.
+    async fn reports(&self, found: &[(&Arc<Job>, Why)]) -> String {
+        let mut out = String::new();
+        for (job, why) in found {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&job.report(*why).await);
+        }
+        let shown: Vec<&Arc<Job>> = found.iter().map(|(job, _)| *job).collect();
+        if let Some(others) = self.table.others(&shown) {
+            out.push('\n');
+            out.push_str(&others);
+        }
+        out
     }
 }
 
@@ -710,8 +644,11 @@ impl Tool for JobTool {
         &self.spec
     }
 
+    /// A `job` call reaches only jobs this session's `bash` started, and an
+    /// empty table reaches nothing: after a resume a wait on an old id must
+    /// read `unknown job N`, not a refusal or an approval prompt.
     fn reaches_only_checked(&self) -> bool {
-        self.table.any()
+        true
     }
 
     fn run<'a>(
@@ -731,9 +668,13 @@ impl Tool for JobTool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use tokio::time::sleep;
+
     use super::*;
     use crate::bash::Bash;
-    use crate::process_group;
+    use crate::process_group::{self, gone, pids};
 
     struct Session {
         bash: Bash,
@@ -769,6 +710,15 @@ mod tests {
         }
     }
 
+    /// The spill file a start result names.
+    fn spill_path_of(started: &ToolOutput) -> PathBuf {
+        started
+            .content
+            .split_once(". output: ")
+            .map(|(_, path)| PathBuf::from(path))
+            .expect("a spill path")
+    }
+
     /// The pid a start result names.
     fn pid_of(started: &ToolOutput) -> i32 {
         let text = started.content.as_ref();
@@ -777,29 +727,6 @@ mod tests {
         rest[..rest.find(')').expect("no closing paren")]
             .parse()
             .expect("a pid")
-    }
-
-    async fn gone(pid: i32) -> bool {
-        for _ in 0..200 {
-            if !process_group::alive(pid) {
-                return true;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-        false
-    }
-
-    async fn pids(tmp: &tempfile::TempDir) -> Vec<i32> {
-        for _ in 0..500 {
-            let text = tokio::fs::read_to_string(tmp.path().join("pids"))
-                .await
-                .unwrap_or_default();
-            if text.ends_with('\n') {
-                return text.lines().filter_map(|line| line.parse().ok()).collect();
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-        Vec::new()
     }
 
     #[tokio::test]
@@ -822,6 +749,7 @@ mod tests {
         let text = output.content.as_ref();
         assert!(!output.is_error, "{text}");
         assert!(text.starts_with("job 1: exit code 3 after "), "{text}");
+        assert!(!text.contains("left running"), "{text}");
         assert!(text.ends_with("\nhi"), "{text}");
     }
 
@@ -1011,7 +939,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = session(&tmp);
         session.start("sleep 60 & echo $! > pids; wait").await;
-        let child = pids(&tmp).await;
+        let child = pids(tmp.path()).await;
         assert_eq!(child.len(), 1, "the child pid was not written");
         assert_eq!(session.table.stop_all().await, [1]);
         assert!(gone(child[0]).await, "the shell's child outlived the run");
@@ -1031,27 +959,53 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = session(&tmp);
         session.start("sleep 60 & echo $! > pids; exit 0").await;
-        let child = pids(&tmp).await;
+        let child = pids(tmp.path()).await;
         assert_eq!(child.len(), 1, "the child pid was not written");
         let output = session.wait(serde_json::json!({ "id": 1 })).await;
+        let text = output.content.as_ref();
+        assert!(text.starts_with("job 1: exit code 0 after "), "{text}");
         assert!(
-            output.content.starts_with("job 1: exit code 0 after "),
-            "{}",
-            output.content
+            text.lines()
+                .next()
+                .is_some_and(|line| line.ends_with(" s; killed the processes it left running")),
+            "{text}"
         );
         assert!(gone(child[0]).await, "a child outlived the job's shell");
     }
 
+    /// The file the start names fills while the job runs, not only when a
+    /// `job` call or the job's end flushes it.
     #[tokio::test]
-    async fn job_unknown_id_after_a_restart() {
+    async fn job_spill_file_fills_while_the_job_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        let started = session.start("echo listening; sleep 60").await;
+        let path = spill_path_of(&started);
+        let mut spilled = String::new();
+        for _ in 0..200 {
+            spilled = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+            if !spilled.is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(spilled, "listening\n");
+        session.table.stop_all().await;
+    }
+
+    /// The table cannot tell a restart from an id it never gave, so the
+    /// text claims neither.
+    #[tokio::test]
+    async fn job_unknown_id_is_unknown() {
         let tmp = tempfile::tempdir().unwrap();
         let session = session(&tmp);
         let output = session.wait(serde_json::json!({ "id": 3 })).await;
         assert!(output.is_error);
-        assert_eq!(
-            output.content.as_ref(),
-            "unknown job 3 (the session restarted)"
-        );
+        assert_eq!(output.content.as_ref(), "unknown job 3");
+        session.start("exit 0").await;
+        let output = session.wait(serde_json::json!({ "id": 2 })).await;
+        assert_eq!(output.content.as_ref(), "unknown job 2");
+        let session = self::session(&tmp);
         let none = session.wait(serde_json::json!({})).await;
         assert!(none.is_error);
         assert!(
@@ -1059,6 +1013,114 @@ mod tests {
             "{}",
             none.content
         );
+    }
+
+    /// After a resume the table is empty, and a wait on an old id still
+    /// reaches the tool under default deny: the model reads `unknown job N`,
+    /// not a refusal or an approval prompt.
+    #[tokio::test]
+    async fn job_default_deny_lets_a_wait_on_an_empty_table_run() {
+        use reagent_agent::guard::{Guard, Verdict};
+        use reagent_config::permissions::{Lists, Rules};
+        use reagent_config::{Layer, Settings};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        let layer = Layer {
+            path: tmp.path().join("config.toml"),
+            settings: Settings {
+                permissions: Lists {
+                    allow: vec!["Bash(git:*)".into()],
+                    default: Some("deny".into()),
+                    ..Lists::default()
+                },
+                ..Settings::default()
+            },
+        };
+        let guard = Guard::new(Rules::from_layers(&[layer], tmp.path(), None).unwrap());
+        let args = r#"{"id":3}"#;
+        assert!(matches!(
+            guard.check(&session.job, NAME, args),
+            Verdict::Run
+        ));
+        let output = session.job.run(args, &CancellationToken::new()).await;
+        assert_eq!(output.content.as_ref(), "unknown job 3");
+    }
+
+    /// A wait with no id shows a job that ended and whose end no result has
+    /// shown, though another job still runs.
+    #[tokio::test]
+    async fn job_without_an_id_shows_an_end_no_result_showed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        session.start("sleep 60").await;
+        session.start("echo built; exit 7").await;
+        let second = Arc::clone(&session.table.lock()[1]);
+        for _ in 0..500 {
+            if !second.running() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!second.running(), "job 2 did not end");
+        let begun = std::time::Instant::now();
+        let output = session.wait(serde_json::json!({ "wait_s": 2 })).await;
+        let text = output.content.as_ref();
+        assert!(begun.elapsed() < Duration::from_secs(1), "{text}");
+        assert!(text.starts_with("job 2: exit code 7 after "), "{text}");
+        assert!(text.ends_with("\nbuilt\nother jobs: 1 running"), "{text}");
+        session.table.stop_all().await;
+    }
+
+    /// Every end no result has shown comes in one wait with no id, and a wait
+    /// on one id counts the other ends it did not show.
+    #[tokio::test]
+    async fn job_without_an_id_shows_every_end_no_result_showed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        session.start("sleep 60").await;
+        session.start("echo two; exit 2").await;
+        session.start("echo three; exit 3").await;
+        let ended: Vec<Arc<Job>> = session.table.lock()[1..].to_vec();
+        for _ in 0..500 {
+            if ended.iter().all(|job| !job.running()) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let one = session
+            .wait(serde_json::json!({ "id": 1, "wait_s": 0 }))
+            .await;
+        assert!(
+            one.content
+                .ends_with("\n[no new output]\nother jobs: 2 ended (not shown yet)"),
+            "{}",
+            one.content
+        );
+        session.start("sleep 60").await;
+        let four = session
+            .wait(serde_json::json!({ "id": 4, "wait_s": 0 }))
+            .await;
+        assert!(
+            four.content
+                .ends_with("\nother jobs: 1 running, 2 ended (not shown yet)"),
+            "{}",
+            four.content
+        );
+        let output = session.wait(serde_json::json!({ "wait_s": 2 })).await;
+        let text = output.content.as_ref();
+        let two = text.find("job 2: exit code 2 after ").expect(text);
+        let three = text.find("\njob 3: exit code 3 after ").expect(text);
+        assert!(two == 0 && two < three, "{text}");
+        assert!(text.contains("\ntwo\n"), "{text}");
+        assert!(text.ends_with("\nthree\nother jobs: 2 running"), "{text}");
+        let again = session.wait(serde_json::json!({ "wait_s": 0 })).await;
+        assert!(
+            again.content.starts_with("job 1: running for "),
+            "{}",
+            again.content
+        );
+        session.table.stop_all().await;
     }
 
     #[tokio::test]
@@ -1099,11 +1161,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = session(&tmp);
         let started = session.start("seq 1 100000").await;
-        let path = started
-            .content
-            .split_once(". output: ")
-            .map(|(_, path)| path.to_string())
-            .expect("a spill path");
+        let path = spill_path_of(&started);
         let output = session.wait(serde_json::json!({ "id": 1 })).await;
         let text = output.content.as_ref();
         let mut expected = String::new();
@@ -1114,8 +1172,9 @@ mod tests {
         assert!(text.starts_with("job 1: exit code 0 after "), "{text}");
         assert!(
             text.contains(&format!(
-                "[new output: {} bytes, the last 4096 below; all output is in {path}]",
-                expected.len()
+                "[new output: {} bytes, the last 4096 below; full output in {}]",
+                expected.len(),
+                path.display()
             )),
             "{}",
             &text[..200]

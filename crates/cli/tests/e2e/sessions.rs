@@ -7,8 +7,9 @@
 use std::path::PathBuf;
 use std::process::Output;
 
-use serde_json::Value;
 use tokio::process::Command;
+
+use crate::common::{Runs, lines, session, text};
 
 /// The binary under test.
 const BIN: &str = env!("CARGO_BIN_EXE_reagent");
@@ -113,11 +114,6 @@ impl Home {
         format!("fake:{}", path.display())
     }
 
-    /// Runs the binary in the work folder, with the home's config and state.
-    async fn run(&self, args: &[&str]) -> Output {
-        self.run_with(args, &[]).await
-    }
-
     /// Runs the binary with `env` set on top of the home's own.
     async fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let work = self.work();
@@ -138,48 +134,18 @@ impl Home {
         }
         command.output().await.expect("the binary runs")
     }
+}
 
-    /// The tool results the session `id` recorded, in order.
-    async fn tool_results(&self, id: &str) -> Vec<String> {
-        let output = self.run(&["session", "cat", id]).await;
-        assert!(
-            output.status.success(),
-            "exit {} stderr {}",
-            output.status,
-            text(&output.stderr)
-        );
-        text(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|line| line["role"] == "tool_result")
-            .filter_map(|line| line["content"].as_str().map(str::to_owned))
-            .collect()
+impl Runs for Home {
+    async fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[]).await
     }
-}
-
-/// The stdout of a run, as text.
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// Every non-empty stdout line of a run, parsed as JSON.
-fn lines(output: &Output) -> Vec<Value> {
-    text(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
 }
 
 /// The text of every tool result of the run whose session `output` starts, read
 /// from its journal: the `--json` line of a tool result carries no text.
 async fn tool_results(home: &Home, output: &Output) -> String {
-    let id = lines(output)
-        .iter()
-        .find(|line| line["type"] == "start")
-        .and_then(|line| line["session"].as_str().map(str::to_owned))
-        .expect("the session of the run");
-    home.tool_results(&id).await.join(" ")
+    home.tool_results(&session(&lines(output))).await.join(" ")
 }
 
 /// A script that calls `name` with `arguments`, then ends the run.

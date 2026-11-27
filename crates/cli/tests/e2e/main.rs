@@ -1,6 +1,7 @@
 //! The end-to-end tests of the binary, one module per area, built as one
 //! program so a test run links and starts one program, not one per file.
 
+mod common;
 mod gateway;
 mod image;
 mod install;

@@ -17,6 +17,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::process::Command;
 
+use crate::common::{Runs, lines, session, text};
+
 const BIN: &str = env!("CARGO_BIN_EXE_reagent");
 
 /// How long a test waits for a line before it fails.
@@ -90,8 +92,9 @@ impl Home {
         tokio::fs::write(&path, body).await.expect("the script");
         format!("fake:{}", path.display())
     }
+}
 
-    /// Runs the binary in the work folder, with the home's config and state.
+impl Runs for Home {
     async fn run(&self, args: &[&str]) -> Output {
         let work = self.work();
         tokio::fs::create_dir_all(&work)
@@ -109,46 +112,6 @@ impl Home {
             .await
             .expect("the binary runs")
     }
-
-    /// The tool results the run's session recorded, in order.
-    async fn tool_results(&self, id: &str) -> Vec<String> {
-        let output = self.run(&["session", "cat", id]).await;
-        assert!(
-            output.status.success(),
-            "exit {} stderr {}",
-            output.status,
-            text(&output.stderr)
-        );
-        let lines = text(&output.stdout);
-        lines
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|line| line["role"] == "tool_result")
-            .filter_map(|line| line["content"].as_str().map(str::to_owned))
-            .collect()
-    }
-}
-
-/// The stdout of a run, as text.
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// Every non-empty stdout line of a run, parsed as JSON.
-fn lines(output: &Output) -> Vec<Value> {
-    text(&output.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).expect("each line is one JSON object"))
-        .collect()
-}
-
-/// The id the start line names.
-fn session(lines: &[Value]) -> String {
-    lines[0]["session"]
-        .as_str()
-        .expect("the start line names a session")
-        .to_owned()
 }
 
 /// The first tool result line of a run.
