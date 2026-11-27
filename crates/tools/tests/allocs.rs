@@ -239,7 +239,7 @@ fn effects_skip_the_text_they_do_not_read() {
 /// Bytes the capture case pushes through a `bash` call.
 const CAPTURE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The most blocks one 8 MB `bash` call may allocate: 544 measured, all of
+/// The most blocks one 8 MB `bash` call may allocate: 529 measured, all of
 /// them around the 128 spill writes and the pipes, none per byte. A copy per
 /// chunk on top of that would put the count over this bound.
 const CAPTURE_BLOCKS: u64 = 600;
@@ -290,7 +290,7 @@ fn perf_capture_eight_megabytes_does_not_allocate_per_chunk() {
 const JOB_BYTES: u64 = 1024 * 1024;
 
 /// The most blocks one background start and one `job` wait on 1 MiB of
-/// output may allocate: 429 measured on macOS, around the spawn, the spill
+/// output may allocate: 424 measured on macOS, around the spawn, the spill
 /// writes, the pipes and the pump task, none per chunk or per byte.
 const JOB_BLOCKS: u64 = 520;
 const _: () = assert!(JOB_BLOCKS < 1000);

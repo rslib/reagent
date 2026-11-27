@@ -2,6 +2,7 @@
 //! output or kill it.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use reagent_agent::tool::{Tool, ToolOutput, parse_args};
 use reagent_ai::ToolSpec;
 
-use crate::bash::{self, CAP, Drained, OnReap, Outcome, Sink, Spill};
+use crate::bash::{self, CAP, CUT_AT, Drained, NOTE_ROOM, OnReap, Outcome, Sink, Spill};
 use crate::process_group::GroupGuard;
 
 /// The name of this tool.
@@ -29,6 +30,10 @@ const MAX_WAIT_S: u64 = 300;
 const SHOWN: usize = 4 * 1024;
 /// The longest partial line kept for an `until` match across reads.
 const LONGEST_LINE: usize = CAP;
+/// The most bytes one result holds, as for a foreground `bash` result.
+const MOST: usize = CUT_AT as usize;
+/// The longest line on the other jobs, with its newline.
+const OTHERS_ROOM: usize = 64;
 /// How long a kill or the run's end waits for a job to be reaped.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -177,9 +182,9 @@ impl JobTable {
             .ok_or_else(|| "no job has started; start one with bash and background".into())
     }
 
-    /// The line on the jobs a result did not show: those that run and those
-    /// whose end no result has shown.
-    fn others(&self, shown: &[&Arc<Job>]) -> Option<String> {
+    /// Writes the line on the jobs a result did not show: those that run and
+    /// those whose end no result has shown.
+    fn others(&self, shown: &[&Arc<Job>], out: &mut String) {
         let (mut running, mut ended) = (0, 0);
         for job in self
             .lock()
@@ -193,14 +198,15 @@ impl JobTable {
                 ended += 1;
             }
         }
-        match (running, ended) {
-            (0, 0) => None,
-            (running, 0) => Some(format!("other jobs: {running} running")),
-            (0, ended) => Some(format!("other jobs: {ended} ended (not shown yet)")),
-            (running, ended) => Some(format!(
-                "other jobs: {running} running, {ended} ended (not shown yet)"
-            )),
-        }
+        let _ = match (running, ended) {
+            (0, 0) => Ok(()),
+            (running, 0) => write!(out, "\nother jobs: {running} running"),
+            (0, ended) => write!(out, "\nother jobs: {ended} ended (not shown yet)"),
+            (running, ended) => write!(
+                out,
+                "\nother jobs: {running} running, {ended} ended (not shown yet)"
+            ),
+        };
     }
 }
 
@@ -260,8 +266,6 @@ enum Stop {
 
 struct End {
     outcome: Outcome,
-    /// The shell ended and its group still held processes, now killed.
-    left_running: bool,
     after: Duration,
 }
 
@@ -318,7 +322,6 @@ impl Job {
         self.spill.lock().await.close().await;
         self.lock().end = Some(End {
             outcome: drained.outcome,
-            left_running: drained.left_running,
             after: self.started.elapsed(),
         });
     }
@@ -354,48 +357,42 @@ impl Job {
         }
     }
 
-    /// The result text: the state and the new output since the last result.
-    async fn report(&self, why: Why) -> String {
+    /// Writes the result text to `out`: the state and the new output since
+    /// the last result. When `out` holds an earlier result and this one would
+    /// take it past `most` bytes, it writes nothing and returns false, so the
+    /// next call shows it.
+    async fn report(&self, why: Why, out: &mut String, most: usize) -> bool {
         let mut spill = self.spill.lock().await;
         spill.flush().await;
         let mut state = self.lock();
         let new = state.total - state.shown;
         let shown = (new as usize).min(SHOWN).min(state.ring.len());
-        let header = match &state.end {
-            Some(end) => format!(
-                "job {}: {} after {}{}",
-                self.id,
-                end_text(&end.outcome, state.stop),
-                seconds(end.after),
-                if end.left_running {
-                    "; killed the processes it left running"
-                } else {
-                    ""
-                }
-            ),
+        let text = bash::tail_text(&state.ring[state.ring.len() - shown..]);
+        let mark = out.len();
+        out.reserve(text.len() + NOTE_ROOM + OTHERS_ROOM + spill.path_len());
+        if mark > 0 {
+            out.push('\n');
+        }
+        let _ = write!(out, "job {}: ", self.id);
+        match &state.end {
+            Some(end) => {
+                end_text(&end.outcome, state.stop, out);
+                let _ = write!(out, " after {:.1} s", end.after.as_secs_f64());
+            }
             None => {
                 let prefix = match why {
                     Why::Matched => "matched; ",
                     Why::WaitEnded => "wait ended; ",
                     Why::Now => "",
                 };
-                format!(
-                    "job {}: {prefix}running for {}",
-                    self.id,
-                    seconds(self.started.elapsed())
-                )
+                let running = self.started.elapsed().as_secs_f64();
+                let _ = write!(out, "{prefix}running for {running:.1} s");
             }
-        };
-        let text = bash::tail_text(&state.ring[state.ring.len() - shown..]);
-        let mut out = String::with_capacity(header.len() + text.len() + 200);
-        out.push_str(&header);
+        }
         out.push('\n');
         if new > shown as u64 {
-            out.push_str(&format!("[new output: {new} bytes, the last {shown} below"));
-            if let Some(place) = spill.place(state.total) {
-                out.push_str("; ");
-                out.push_str(&place);
-            }
+            let _ = write!(out, "[new output: {new} bytes, the last {shown} below");
+            spill.place(state.total, out);
             out.push_str("]\n");
         }
         if new == 0 {
@@ -403,33 +400,33 @@ impl Job {
         } else {
             out.push_str(text.strip_suffix('\n').unwrap_or(&text));
         }
+        if mark > 0 && out.len() > most {
+            out.truncate(mark);
+            return false;
+        }
         state.shown = state.total;
         if state.end.is_some() {
             state.end_shown = true;
             state.ring = Vec::new();
         }
-        out
+        true
     }
 }
 
-fn end_text(outcome: &Outcome, stop: Option<Stop>) -> String {
-    match (outcome, stop) {
-        (Outcome::TimedOut(ms), _) => format!("killed at its life cap of {ms} ms"),
-        (Outcome::WaitFailed(error), _) => format!("cannot wait for the job: {error}"),
+fn end_text(outcome: &Outcome, stop: Option<Stop>, out: &mut String) {
+    let _ = match (outcome, stop) {
+        (Outcome::TimedOut(ms), _) => write!(out, "killed at its life cap of {ms} ms"),
+        (Outcome::WaitFailed(error), _) => write!(out, "cannot wait for the job: {error}"),
         (Outcome::Exited(status), _) if status.code().is_some() => {
-            format!("exit code {}", status.code().unwrap_or_default())
+            write!(out, "exit code {}", status.code().unwrap_or_default())
         }
-        (Outcome::Exited(_), Some(Stop::RunEnd)) => "stopped at run end".into(),
-        (Outcome::Exited(_), Some(Stop::Kill)) | (Outcome::Cancelled, _) => "killed".into(),
+        (Outcome::Exited(_), Some(Stop::RunEnd)) => write!(out, "stopped at run end"),
+        (Outcome::Exited(_), Some(Stop::Kill)) | (Outcome::Cancelled, _) => write!(out, "killed"),
         (Outcome::Exited(status), None) => match status.signal() {
-            Some(signal) => format!("killed by signal {signal}"),
-            None => "exit code unknown".into(),
+            Some(signal) => write!(out, "killed by signal {signal}"),
+            None => write!(out, "exit code unknown"),
         },
-    }
-}
-
-fn seconds(time: Duration) -> String {
-    format!("{:.1} s", time.as_secs_f64())
+    };
 }
 
 /// Whether a whole line of `bytes`, joined to the partial line in `carry`,
@@ -578,20 +575,18 @@ impl JobTool {
         ToolOutput::ok(self.reports(&found).await)
     }
 
-    /// The reports of `found`, then the line on the other jobs.
+    /// The reports of `found` that fit in [`MOST`] bytes, in id order, then
+    /// the line on the other jobs, which counts those that did not fit.
     async fn reports(&self, found: &[(&Arc<Job>, Why)]) -> String {
         let mut out = String::new();
+        let mut shown: Vec<&Arc<Job>> = Vec::with_capacity(found.len());
         for (job, why) in found {
-            if !out.is_empty() {
-                out.push('\n');
+            if !job.report(*why, &mut out, MOST - OTHERS_ROOM).await {
+                break;
             }
-            out.push_str(&job.report(*why).await);
+            shown.push(job);
         }
-        let shown: Vec<&Arc<Job>> = found.iter().map(|(job, _)| *job).collect();
-        if let Some(others) = self.table.others(&shown) {
-            out.push('\n');
-            out.push_str(&others);
-        }
+        self.table.others(&shown, &mut out);
         out
     }
 }
@@ -630,7 +625,7 @@ pub fn spec() -> ToolSpec {
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
-                "id": { "type": "integer", "description": "Omit for any running job." },
+                "id": { "type": "integer", "description": "Omit for any job." },
                 "wait_s": { "type": "integer", "minimum": 0, "maximum": 300, "description": "Default 30; 0 checks now." },
                 "until": { "type": "string", "description": "A regex." },
                 "kill": { "type": "boolean", "description": "Kill the job." }
@@ -963,14 +958,97 @@ mod tests {
         assert_eq!(child.len(), 1, "the child pid was not written");
         let output = session.wait(serde_json::json!({ "id": 1 })).await;
         let text = output.content.as_ref();
-        assert!(text.starts_with("job 1: exit code 0 after "), "{text}");
-        assert!(
-            text.lines()
-                .next()
-                .is_some_and(|line| line.ends_with(" s; killed the processes it left running")),
-            "{text}"
-        );
+        let first = text.lines().next().unwrap_or_default();
+        assert!(first.starts_with("job 1: exit code 0 after "), "{text}");
+        // A group that holds only a zombie takes the kill too, so the text
+        // cannot tell whether a process was left running.
+        assert!(first.ends_with(" s"), "{text}");
         assert!(gone(child[0]).await, "a child outlived the job's shell");
+    }
+
+    /// Output that comes in small chunks reaches the spill file in one write
+    /// per quiet spell, not one per chunk.
+    #[tokio::test]
+    async fn job_spill_writes_once_per_quiet_spell_not_per_chunk() {
+        const CHUNKS: u64 = 100;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        let begun = std::time::Instant::now();
+        session
+            .start(&format!(
+                "for i in $(seq 1 {CHUNKS}); do echo $i; sleep 0.01; done; echo done; sleep 60"
+            ))
+            .await;
+        let output = session
+            .wait(serde_json::json!({ "id": 1, "until": "^done$", "wait_s": 60 }))
+            .await;
+        let elapsed = begun.elapsed();
+        assert!(
+            output.content.starts_with("job 1: matched; "),
+            "{}",
+            output.content
+        );
+        let job = Arc::clone(&session.table.lock()[0]);
+        let writes = job.spill.lock().await.writes();
+        // A write per quiet spell, the flush of the call and one for slack.
+        let most = (elapsed.as_millis() / bash::QUIET.as_millis()) as u64 + 2;
+        eprintln!("spill writes: {writes} for {CHUNKS} chunks in {elapsed:?}, at most {most}");
+        assert!(
+            writes <= most,
+            "{writes} spill writes for {CHUNKS} chunks in {elapsed:?}, over {most}"
+        );
+        session.table.stop_all().await;
+    }
+
+    /// One result stays within the cap of a foreground result. A wait with no
+    /// id shows the ends that fit in id order and counts the rest as not shown
+    /// yet, so the next waits show them.
+    #[tokio::test]
+    async fn job_one_result_stays_within_the_cap_and_the_next_show_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        for _ in 0..MAX_LIVE {
+            session.start("seq 1 2000").await;
+        }
+        let jobs: Vec<Arc<Job>> = session.table.lock().to_vec();
+        for _ in 0..500 {
+            if jobs.iter().all(|job| !job.running()) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(jobs.iter().all(|job| !job.running()), "a job did not end");
+        let mut shown = Vec::new();
+        let mut calls = 0;
+        loop {
+            let output = session.wait(serde_json::json!({ "wait_s": 0 })).await;
+            let text = output.content.as_ref();
+            calls += 1;
+            assert!(
+                text.len() <= MOST,
+                "{} bytes in one result, over {MOST}",
+                text.len()
+            );
+            let before = shown.len();
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("job ")
+                    && let Some((id, _)) = rest.split_once(": exit code 0 after ")
+                {
+                    shown.push(id.parse::<u32>().expect("a job id"));
+                }
+            }
+            assert_eq!(
+                text.matches("\n1999\n2000").count(),
+                shown.len() - before,
+                "{text}"
+            );
+            if !text.contains("not shown yet") {
+                break;
+            }
+            assert!(calls < 8, "{text}");
+        }
+        assert!(calls > 1, "every end fit in one result");
+        assert_eq!(shown, (1..=MAX_LIVE as u32).collect::<Vec<_>>());
     }
 
     /// The file the start names fills while the job runs, not only when a

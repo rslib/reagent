@@ -2,6 +2,7 @@
 //! sees while spilling the full output to a file when it is large.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,10 @@ const MAX_LIFE_MS: u64 = 7_200_000;
 /// Bytes kept in each of the model-facing head and tail.
 pub(crate) const CAP: usize = 8 * 1024;
 /// Output up to this size is shown whole and not spilled.
-const CUT_AT: u64 = 2 * CAP as u64;
+pub(crate) const CUT_AT: u64 = 2 * CAP as u64;
+/// Room for the lines a result puts around its output, besides the spill
+/// path, so the result is built in one block.
+pub(crate) const NOTE_ROOM: usize = 256;
 /// The spill file stops growing here, so `yes` cannot fill the disk.
 pub(crate) const SPILL_CAP: u64 = 64 * 1024 * 1024;
 /// Bytes read from a pipe at once, and the spill buffer's size, so a large
@@ -547,14 +551,12 @@ pub(crate) struct Drained {
     pub(crate) outcome: Outcome,
     /// A pipe was still open when the grace time ran out.
     pub(crate) pipe_held: bool,
-    /// The kill of [`OnReap::Kill`] found a process the shell left running.
-    pub(crate) left_running: bool,
 }
 
 /// How long output waits in a sink's buffer before a flush writes it, so a
 /// slow stream reaches its file soon and a fast one costs one write per
 /// `QUIET`, never one per chunk.
-const QUIET: Duration = Duration::from_millis(100);
+pub(crate) const QUIET: Duration = Duration::from_millis(100);
 
 /// Drains both pipes into `sink` while it waits for the shell, and kills the
 /// group at `timeout_ms` or on `cancel`.
@@ -573,7 +575,6 @@ pub(crate) async fn drain(
     let mut err_buf = vec![0_u8; BUF];
     let mut ended: Option<Outcome> = None;
     let mut reaped = false;
-    let mut left_running = false;
     let timer = sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(timer);
     // Set from the timer, not the clock: a sink that never holds bytes
@@ -607,7 +608,7 @@ pub(crate) async fn drain(
                 // or killed now, never later.
                 match on_reap {
                     OnReap::Disarm => group.disarm(),
-                    OnReap::Kill => left_running = group.kill(),
+                    OnReap::Kill => group.kill(),
                 }
                 if ended.is_none() {
                     ended = Some(match status {
@@ -651,7 +652,6 @@ pub(crate) async fn drain(
     Drained {
         outcome: ended.unwrap_or(Outcome::Cancelled),
         pipe_held: stdout.is_some() || stderr.is_some(),
-        left_running,
     }
 }
 
@@ -788,28 +788,35 @@ impl Spill {
         }
     }
 
-    /// Where the full output of `total` bytes is, for the text: `None` when
-    /// no spill was tried.
-    pub(crate) fn place(&self, total: u64) -> Option<String> {
-        match self {
+    /// Writes `; ` and where the full output of `total` bytes is to `out`,
+    /// for the text, or nothing when no spill was tried.
+    pub(crate) fn place(&self, total: u64, out: &mut String) {
+        let _ = match self {
             Spill::Open { path, written, .. } | Spill::Closed { path, written }
                 if *written < total =>
             {
-                Some(format!(
-                    "the first {written} bytes are in {}",
-                    path.display()
-                ))
+                write!(out, "; the first {written} bytes are in {}", path.display())
             }
             Spill::Open { path, .. } | Spill::Closed { path, .. } => {
-                Some(format!("full output in {}", path.display()))
+                write!(out, "; full output in {}", path.display())
             }
-            Spill::Failed(error) => Some(format!("cannot save the full output: {error}")),
-            Spill::None => None,
+            Spill::Failed(error) => write!(out, "; cannot save the full output: {error}"),
+            Spill::None => Ok(()),
+        };
+    }
+
+    /// The length of the path or error that [`Spill::place`] writes, the
+    /// part of its text that [`NOTE_ROOM`] does not cover.
+    pub(crate) fn path_len(&self) -> usize {
+        match self {
+            Spill::Open { path, .. } | Spill::Closed { path, .. } => path.as_os_str().len(),
+            Spill::Failed(error) => error.len(),
+            Spill::None => 0,
         }
     }
 
     #[cfg(test)]
-    fn writes(&self) -> u64 {
+    pub(crate) fn writes(&self) -> u64 {
         match self {
             Spill::Open { writes, .. } => *writes,
             _ => 0,
@@ -880,17 +887,14 @@ impl Collect {
                 Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
             };
         }
-        let total = self.total;
-        let note = match self.spill.place(total) {
-            Some(place) => format!("[output cut: {total} bytes; {place}]"),
-            None => format!("[output cut: {total} bytes]"),
-        };
         let head = head_text(&self.head);
         // The tail may hold up to 2 * CAP bytes between drains; show CAP.
         let tail = tail_text(&self.tail[self.tail.len().saturating_sub(CAP)..]);
-        let mut text = String::with_capacity(note.len() + head.len() + tail.len() + 6);
-        text.push_str(&note);
-        text.push('\n');
+        let mut text =
+            String::with_capacity(NOTE_ROOM + self.spill.path_len() + head.len() + tail.len());
+        let _ = write!(text, "[output cut: {} bytes", self.total);
+        self.spill.place(self.total, &mut text);
+        text.push_str("]\n");
         text.push_str(&head);
         text.push_str("\n...\n");
         text.push_str(&tail);
@@ -1825,8 +1829,8 @@ mod tests {
         );
     }
 
-    /// A write that fails keeps its error for the text, and the spill writes
-    /// nothing more. The file reports a failed write at the next flush.
+    /// A partial buffer whose flush fails turns the spill into `Failed`, the
+    /// text names its error, and a later push leaves it failed.
     #[tokio::test]
     async fn a_failed_spill_write_keeps_its_error() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1839,12 +1843,16 @@ mod tests {
             buffer: Vec::with_capacity(BUF),
             writes: 0,
         };
-        spill.push(&vec![b'x'; BUF]).await;
+        spill.push(b"partial").await;
+        assert!(spill.holds(), "a partial buffer was written at once");
         spill.flush().await;
         let Spill::Failed(error) = &spill else {
-            panic!("a write to a read-only file did not fail");
+            panic!("a flush to a read-only file did not fail");
         };
         assert!(!error.is_empty());
+        let mut text = String::new();
+        spill.place(7, &mut text);
+        assert_eq!(text, format!("; cannot save the full output: {error}"));
         spill.push(b"more").await;
         assert!(matches!(spill, Spill::Failed(_)));
     }

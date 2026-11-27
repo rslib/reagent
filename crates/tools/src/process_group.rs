@@ -25,12 +25,11 @@ impl GroupGuard {
         }
     }
 
-    /// Kills the group now and reports whether a process of it was there to
-    /// get the signal. Later calls and the drop do nothing.
-    pub fn kill(&self) -> bool {
-        match self.pgid.swap(0, Ordering::Relaxed) {
-            0 => false,
-            pgid => killpg(Pid::from_raw(pgid), Signal::SIGKILL).is_ok(),
+    /// Kills the group now. Later calls and the drop do nothing.
+    pub fn kill(&self) {
+        let pgid = self.pgid.swap(0, Ordering::Relaxed);
+        if pgid != 0 {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
         }
     }
 
