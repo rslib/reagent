@@ -39,13 +39,18 @@ pub mod methods {
 
 const JSONRPC: &str = "2.0";
 
-/// How a `send` joins the run: after the current tool calls, or after the run.
+/// How a `send` joins the run: after the current tool calls, after the run, or
+/// now, which stops the current turn and starts the next run with the message.
+///
+/// A worker that predates `now` answers it with invalid params (-32602), so
+/// [`MAJOR`] stays the same.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     #[default]
     Steer,
     Queue,
+    Now,
 }
 
 /// How a client answers an approval request.
@@ -848,6 +853,22 @@ mod tests {
                 Request::Command {
                     name: Cow::Borrowed("deploy"),
                     args: Cow::Borrowed(""),
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn a_send_decodes_the_now_mode() {
+        assert_eq!(
+            decode_ok(
+                br#"{"jsonrpc":"2.0","id":3,"method":"send","params":{"text":"stop","mode":"now"}}"#
+            ),
+            (
+                Some(3),
+                Request::Send {
+                    text: Cow::Borrowed("stop"),
+                    mode: Mode::Now,
                 }
             )
         );

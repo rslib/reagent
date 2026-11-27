@@ -39,7 +39,7 @@ pub enum MessageState {
 /// Why a message never reached the conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropReason {
-    /// A cancel cleared it while it waited.
+    /// A cancel or a later `now` message cleared it while it waited.
     Cancelled,
     /// The session ended before a run carried it.
     Ended,
@@ -118,7 +118,7 @@ pub enum Event {
         message: u64,
         /// The client that sent the message.
         client: ClientId,
-        /// How the message joined the session: a steer or a queue.
+        /// How the message joined the session: a steer, a queue or a `now`.
         mode: SendMode,
         /// The text the client sent, shared with the conversation.
         text: Text,

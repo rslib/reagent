@@ -1999,8 +1999,9 @@ async fn handle(
                 mode: send_mode(mode),
             };
             // Read before the send, so the answer names the session the
-            // message found.
-            let disposition = if shared.running() {
+            // message found. A `now` message stops that run and starts the
+            // next one.
+            let disposition = if mode != message::Mode::Now && shared.running() {
                 "queued"
             } else {
                 "started"
@@ -2501,6 +2502,7 @@ fn send_mode(mode: message::Mode) -> SendMode {
     match mode {
         message::Mode::Steer => SendMode::Steer,
         message::Mode::Queue => SendMode::Queue,
+        message::Mode::Now => SendMode::Now,
     }
 }
 

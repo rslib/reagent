@@ -366,8 +366,10 @@ impl<'a> Agent<'a> {
     /// Runs the conversation as [`Agent::run`] does, and takes the commands of
     /// a live session at each boundary of the run: a steer message joins the
     /// conversation after the tool results and before the next request, a
-    /// queued message waits for the next run, a cancel ends the turn and a set
-    /// changes the next request.
+    /// queued message waits for the next run, a cancel ends the turn, a `now`
+    /// message ends the turn and waits for the next run and a set changes the
+    /// next request. A run that starts while a `now` message waits ends as
+    /// cancelled before its first request.
     ///
     /// The commands are read without waiting, so a run makes no extra wakeup
     /// and adds no timer. The run gets a token of its own, a child of the
@@ -671,14 +673,21 @@ impl<'a> Agent<'a> {
 
     /// Takes every command a live session holds, without waiting on the inbox:
     /// a message waits for the next boundary or run, and a set waits for the
-    /// next request. Returns whether a client cancelled; the commands after a
-    /// cancel stay in the inbox.
+    /// next request. Returns whether a client cancelled or a `now` message
+    /// waits; the commands after either stay in the inbox.
     pub(crate) async fn take_commands(
         &mut self,
         inbox: &mut Inbox,
         events: &mpsc::Sender<Event>,
     ) -> bool {
-        while let Some(command) = inbox.ready() {
+        loop {
+            if inbox.has_now() {
+                self.token.cancel();
+                return true;
+            }
+            let Some(command) = inbox.ready() else {
+                return false;
+            };
             match command {
                 Command::Send {
                     message,
@@ -712,7 +721,6 @@ impl<'a> Agent<'a> {
                 } => self.answered(client, id, answers, events).await,
             }
         }
-        false
     }
 
     /// Records a compaction of the history: the event, the base a resume reads
@@ -897,7 +905,9 @@ impl<'a> Agent<'a> {
     }
 
     /// Accepts one message of a live session: every client sees it, and it
-    /// waits for the next boundary (a steer) or for the next run (a queue).
+    /// waits for the next boundary (a steer) or for the next run (a queue or a
+    /// `now`). A `now` message drops what it replaces; the caller stops the
+    /// run, if one is open.
     ///
     /// The text is shared with the conversation and with the event, never
     /// copied.
@@ -927,6 +937,10 @@ impl<'a> Agent<'a> {
         match mode {
             SendMode::Steer => inbox.steer(waiting),
             SendMode::Queue => inbox.queue(waiting),
+            SendMode::Now => {
+                let replaced = inbox.interrupt(waiting);
+                self.dropped(replaced, events).await;
+            }
         }
     }
 
@@ -944,7 +958,13 @@ impl<'a> Agent<'a> {
     /// Tells every client that a cancel dropped each message the inbox waits
     /// with, once per message.
     pub(crate) async fn drop_waiting(&self, inbox: &mut Inbox, events: &mpsc::Sender<Event>) {
-        for waiting in inbox.clear_waiting() {
+        self.dropped(inbox.clear_waiting(), events).await;
+    }
+
+    /// Tells every client that each of `messages` never reaches the
+    /// conversation.
+    async fn dropped(&self, messages: impl Iterator<Item = Waiting>, events: &mpsc::Sender<Event>) {
+        for waiting in messages {
             let event = Event::MessageState {
                 message: waiting.message,
                 state: MessageState::Dropped,
@@ -1062,9 +1082,9 @@ impl<'a> Agent<'a> {
     /// Handles one command of a live session that arrived while the model
     /// streamed its reply.
     ///
-    /// Only a cancel acts at once: a message and a setting wait for the next
-    /// boundary, because the request in flight and the history it reads cannot
-    /// change under it.
+    /// Only a cancel and a `now` message act at once, by stopping the run: any
+    /// other message and a setting wait for the next boundary, because the
+    /// request in flight and the history it reads cannot change under it.
     async fn take_stream(&self, command: Command, inbox: &mut Inbox, events: &mpsc::Sender<Event>) {
         match command {
             Command::Send {
@@ -1081,6 +1101,9 @@ impl<'a> Agent<'a> {
                     events,
                 )
                 .await;
+                if mode == SendMode::Now {
+                    self.token.cancel();
+                }
             }
             Command::Cancel { .. } => {
                 self.drop_waiting(inbox, events).await;

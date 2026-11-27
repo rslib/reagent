@@ -653,6 +653,7 @@ fn send_mode(mode: SendMode) -> &'static str {
     match mode {
         SendMode::Steer => "steer",
         SendMode::Queue => "queue",
+        SendMode::Now => "now",
     }
 }
 

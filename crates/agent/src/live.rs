@@ -1,4 +1,5 @@
-//! A live session: many clients steer, queue, cancel and set one running agent.
+//! A live session: many clients steer, queue, interrupt, cancel and set one
+//! running agent.
 //!
 //! A client sends [`Command`]s on a bounded channel. The session drains them
 //! only at the boundaries of a run (after a tool batch, before a request) with
@@ -30,6 +31,11 @@ pub enum SendMode {
     Steer,
     /// Held until the run ends; it starts the next run.
     Queue,
+    /// Stops the current turn and starts the next run, ahead of every message
+    /// that waits. It drops the steer messages that wait and an earlier `Now`
+    /// message that no run carries yet, and keeps the queue. With no run open
+    /// it starts one.
+    Now,
 }
 
 /// A provider a client switches the session to, shared so a request that is
@@ -201,10 +207,14 @@ pub const COMMANDS: usize = 64;
 /// The side a client sends its commands on.
 pub type Sender = mpsc::Sender<Command>;
 
-/// The commands of one session, its steer list and its queue.
+/// The commands of one session, its `now` message, its steer list and its
+/// queue.
 #[derive(Debug)]
 pub struct Inbox {
     commands: mpsc::Receiver<Command>,
+    /// The message that stopped the current run and starts the next one, ahead
+    /// of every other.
+    now: Option<Waiting>,
     /// Steer messages taken from the channel that no request has carried yet.
     pending: Vec<Waiting>,
     /// Messages that start a run once the current one ends, oldest first.
@@ -220,6 +230,7 @@ pub fn channel() -> (Sender, Inbox) {
     let (sender, commands) = mpsc::channel(COMMANDS);
     let inbox = Inbox {
         commands,
+        now: None,
         pending: Vec::new(),
         queue: VecDeque::new(),
         held: Vec::new(),
@@ -262,6 +273,18 @@ impl Inbox {
         self.queue.push_back(waiting);
     }
 
+    /// Holds a `now` message and takes the messages it replaces: an earlier
+    /// `now` message and the steer messages, which were for the work it stops.
+    pub(crate) fn interrupt(&mut self, waiting: Waiting) -> impl Iterator<Item = Waiting> + '_ {
+        let earlier = self.now.replace(waiting);
+        earlier.into_iter().chain(self.pending.drain(..))
+    }
+
+    /// Whether a `now` message waits for its run.
+    pub(crate) fn has_now(&self) -> bool {
+        self.now.is_some()
+    }
+
     /// Holds settings a stream took, for the next boundary.
     pub(crate) fn hold(&mut self, settings: Settings) {
         self.held.push(settings);
@@ -296,11 +319,14 @@ impl Inbox {
         !self.pending.is_empty()
     }
 
-    /// Takes the steer texts and the queued messages a cancel drops, oldest
-    /// first: a cancel stops the work a client asked for, and a client that
-    /// wants it again sends it again.
+    /// Takes every waiting message a cancel drops, the `now` message first: a
+    /// cancel stops the work a client asked for, and a client that wants it
+    /// again sends it again.
     pub(crate) fn clear_waiting(&mut self) -> impl Iterator<Item = Waiting> + '_ {
-        self.pending.drain(..).chain(self.queue.drain(..))
+        let now = self.now.take();
+        now.into_iter()
+            .chain(self.pending.drain(..))
+            .chain(self.queue.drain(..))
     }
 
     /// The settings waiting for a boundary, oldest first.
@@ -315,7 +341,7 @@ impl Inbox {
 
     /// Whether a message starts the next run right away.
     fn started(&self) -> bool {
-        !self.pending.is_empty() || !self.queue.is_empty()
+        self.now.is_some() || !self.pending.is_empty() || !self.queue.is_empty()
     }
 }
 
@@ -323,9 +349,9 @@ impl Inbox {
 /// queued: one run per user message, and a message that arrives while the
 /// session waits starts the next run.
 ///
-/// A run ends on its own or on a [`Command::Cancel`]; the session stays open
-/// after either, and a message that a client sent while the run was open
-/// starts the next one.
+/// A run ends on its own, on a [`Command::Cancel`] or on a [`SendMode::Now`]
+/// message; the session stays open after each. A `now` message starts the next
+/// run, and else a message that a client sent while the run was open does.
 pub async fn run_live(
     agent: &mut Agent<'_>,
     history: &mut Vec<Message>,
@@ -344,10 +370,14 @@ pub async fn run_live(
                 .idle(command, history, &mut journal, inbox, events)
                 .await;
         }
-        // A run starts with the steer texts taken while the session waited, or
-        // else the oldest queued message. They go to history only: the run
-        // writes them to the journal with the rest of what it has not written.
-        let mut start = inbox.take_pending();
+        // A run starts with the `now` message, else the steer texts taken while
+        // the session waited, or else the oldest queued message. They go to
+        // history only: the run writes them to the journal with the rest of what
+        // it has not written.
+        let mut start: Vec<Waiting> = inbox.now.take().into_iter().collect();
+        if start.is_empty() {
+            start = inbox.take_pending();
+        }
         if start.is_empty()
             && let Some(first) = inbox.pop()
         {
@@ -451,13 +481,10 @@ mod tests {
         }
 
         fn stream(&self, request: &Request<'_>) -> BoxStream<'static, Result<StreamEvent, Error>> {
-            self.requests.lock().expect("requests lock").push(
-                request
-                    .messages
-                    .iter()
-                    .map(|message| (message.role(), text_of(message)))
-                    .collect(),
-            );
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .push(seen_messages(request));
             for command in self
                 .plan
                 .lock()
@@ -473,6 +500,15 @@ mod tests {
             self.opened.notify_one();
             self.fake.stream(request)
         }
+    }
+
+    /// The messages of `request`, as a test reads them back.
+    fn seen_messages(request: &Request<'_>) -> Vec<SeenMessage> {
+        request
+            .messages
+            .iter()
+            .map(|message| (message.role(), text_of(message)))
+            .collect()
     }
 
     /// The visible text of `message`, or the tool text of a call and a result,
@@ -1180,8 +1216,9 @@ mod tests {
 
     /// A provider whose first reply never ends, and whose later replies say
     /// `done`.
+    #[derive(Default)]
     struct Endless {
-        requests: Mutex<usize>,
+        requests: Mutex<Vec<Vec<SeenMessage>>>,
         opened: Notify,
     }
 
@@ -1190,11 +1227,11 @@ mod tests {
             "endless"
         }
 
-        fn stream(&self, _request: &Request<'_>) -> BoxStream<'static, Result<StreamEvent, Error>> {
+        fn stream(&self, request: &Request<'_>) -> BoxStream<'static, Result<StreamEvent, Error>> {
             let first = {
                 let mut requests = self.requests.lock().expect("requests lock");
-                *requests += 1;
-                *requests == 1
+                requests.push(seen_messages(request));
+                requests.len() == 1
             };
             self.opened.notify_one();
             if first {
@@ -1208,10 +1245,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_ends_the_turn_and_the_session_stays_open() {
         let (tx, mut inbox) = channel();
-        let provider = Endless {
-            requests: Mutex::new(0),
-            opened: Notify::new(),
-        };
+        let provider = Endless::default();
         let registry = registry();
         let mut history = Vec::new();
         let mut agent = Agent::new(&provider, &registry, config(), CancellationToken::new());
@@ -1437,9 +1471,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_cancel_reaches_a_running_tool_at_once() {
-        let (tx, mut inbox) = channel();
+    /// The `slow` tool, and the notice that it started.
+    fn slow_registry() -> (Registry, std::sync::Arc<Notify>) {
         let started = std::sync::Arc::new(Notify::new());
         let mut registry = Registry::new();
         registry.add(Slow {
@@ -1450,6 +1483,348 @@ mod tests {
             },
             started: started.clone(),
         });
+        (registry, started)
+    }
+
+    /// A queued message 1001, a steer message 1002 and the `now` message 1003.
+    fn now_after_two() -> [Command; 3] {
+        [
+            send_as(1001, 7, "then this", Vec::new(), SendMode::Queue),
+            send_as(1002, 7, "also this", Vec::new(), SendMode::Steer),
+            send_as(1003, 7, "do this instead", Vec::new(), SendMode::Now),
+        ]
+    }
+
+    /// How each run of `seen` ended, and where its end is.
+    fn run_ends(seen: &[Event]) -> (Vec<TurnEndReason>, Vec<usize>) {
+        seen.iter()
+            .enumerate()
+            .filter_map(|(at, event)| match event {
+                Event::RunEnd(reason) => Some((*reason, at)),
+                _ => None,
+            })
+            .unzip()
+    }
+
+    /// Checks the events of [`now_after_two`] sent into an open run: one
+    /// cancelled turn with the steer message dropped, then the `now` message's
+    /// run and then the queued message's run.
+    fn assert_now_order(seen: &[Event]) {
+        let (reasons, ends) = run_ends(seen);
+        assert_eq!(
+            reasons,
+            [
+                TurnEndReason::Cancelled,
+                TurnEndReason::EndTurn,
+                TurnEndReason::EndTurn
+            ],
+            "{seen:?}"
+        );
+        let cancelled = seen
+            .iter()
+            .filter(|event| matches!(event, Event::TurnEnd(TurnEndReason::Cancelled)))
+            .count();
+        assert_eq!(cancelled, 1, "one cancelled turn: {seen:?}");
+        assert!(
+            seen.iter().any(|event| matches!(
+                event,
+                Event::UserMessage {
+                    message: 1003,
+                    mode: SendMode::Now,
+                    ..
+                }
+            )),
+            "{seen:?}"
+        );
+        let (steer, state, reason) = state_of(seen, 1002);
+        assert_eq!(
+            (state, reason),
+            (MessageState::Dropped, Some(DropReason::Cancelled))
+        );
+        let (now, state, _) = state_of(seen, 1003);
+        assert_eq!(state, MessageState::Landed);
+        let (queued, state, _) = state_of(seen, 1001);
+        assert_eq!(state, MessageState::Landed);
+        assert!(
+            steer < ends[0] && ends[0] < now && now < ends[1] && ends[1] < queued,
+            "dropped, then the cancelled run, the now run and the queued run: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_now_message_during_a_tool_call_stops_the_turn_and_runs_before_the_queue() {
+        let (tx, mut inbox) = channel();
+        let (registry, started) = slow_registry();
+        let script = Script::new(
+            vec![
+                tool_reply("c1", "slow"),
+                text_reply("now done"),
+                text_reply("queued done"),
+            ],
+            Vec::new(),
+            tx.clone(),
+        );
+        let mut history = Vec::new();
+        let mut agent = Agent::new(&script, &registry, config(), CancellationToken::new());
+        let (events, mut rx) = mpsc::channel(256);
+
+        let driver = async {
+            tx.send(send(1, "build it", SendMode::Steer))
+                .await
+                .expect("the session is open");
+            started.notified().await;
+            for command in now_after_two() {
+                tx.send(command).await.expect("the session is open");
+            }
+            let seen = events_until(&mut rx, 3).await;
+            script.close();
+            drop(tx);
+            seen
+        };
+        let session = run_live(&mut agent, &mut history, None, &events, &mut inbox);
+        let (_, seen) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .expect("a now message stops a tool call within a second");
+
+        assert_now_order(&seen);
+        let requests = script.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(
+            requests[1]
+                .iter()
+                .map(|(role, _)| *role)
+                .collect::<Vec<_>>(),
+            [Role::User, Role::Assistant, Role::ToolResult, Role::User],
+            "the cancelled call keeps its result: {requests:?}"
+        );
+        assert_eq!(
+            requests[1].last(),
+            Some(&(Role::User, "do this instead".to_string()))
+        );
+        assert_eq!(
+            requests[2].last(),
+            Some(&(Role::User, "then this".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_now_message_during_a_stream_stops_the_turn_and_runs_before_the_queue() {
+        let (tx, mut inbox) = channel();
+        let provider = Endless::default();
+        let registry = registry();
+        let mut history = Vec::new();
+        let mut agent = Agent::new(&provider, &registry, config(), CancellationToken::new());
+        let (events, mut rx) = mpsc::channel(256);
+
+        let driver = async {
+            tx.send(send(1, "hello", SendMode::Steer))
+                .await
+                .expect("the session is open");
+            provider.opened.notified().await;
+            for command in now_after_two() {
+                tx.send(command).await.expect("the session is open");
+            }
+            let seen = events_until(&mut rx, 3).await;
+            drop(tx);
+            seen
+        };
+        let session = run_live(&mut agent, &mut history, None, &events, &mut inbox);
+        let (_, seen) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .expect("a now message stops a stream within a second");
+
+        assert_now_order(&seen);
+        let requests = provider.requests.lock().expect("requests lock").clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(
+            requests[1],
+            [
+                (Role::User, "hello".to_string()),
+                (Role::User, "do this instead".to_string()),
+            ]
+        );
+        assert_eq!(
+            requests[2].last(),
+            Some(&(Role::User, "then this".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_now_message_starts_a_run() {
+        let (tx, mut inbox) = channel();
+        let script = Script::new(
+            vec![text_reply("done"), text_reply("ok")],
+            Vec::new(),
+            tx.clone(),
+        );
+        let registry = registry();
+        let mut history = Vec::new();
+        let mut agent = Agent::new(&script, &registry, config(), CancellationToken::new());
+        let (events, mut rx) = mpsc::channel(256);
+
+        let driver = async {
+            tx.send(send_as(1001, 1, "hello", Vec::new(), SendMode::Now))
+                .await
+                .expect("the session is open");
+            let mut seen = events_until(&mut rx, 1).await;
+            // The session token is untouched: a later run completes.
+            tx.send(send(1, "again", SendMode::Queue))
+                .await
+                .expect("the session is open");
+            seen.extend(events_until(&mut rx, 1).await);
+            script.close();
+            drop(tx);
+            seen
+        };
+        let session = run_live(&mut agent, &mut history, None, &events, &mut inbox);
+        let (_, seen) = tokio::join!(session, driver);
+
+        assert_eq!(
+            run_ends(&seen).0,
+            [TurnEndReason::EndTurn, TurnEndReason::EndTurn]
+        );
+        assert_eq!(state_of(&seen, 1001).1, MessageState::Landed);
+        assert_eq!(script.requests()[0], [(Role::User, "hello".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn the_last_now_message_of_a_turn_wins_and_a_later_steer_follows_it() {
+        let (tx, mut inbox) = channel();
+        let (registry, started) = slow_registry();
+        let script = Script::new(
+            vec![tool_reply("c1", "slow"), text_reply("done")],
+            Vec::new(),
+            tx.clone(),
+        );
+        let mut history = Vec::new();
+        let mut agent = Agent::new(&script, &registry, config(), CancellationToken::new());
+        let (events, mut rx) = mpsc::channel(256);
+
+        let driver = async {
+            tx.send(send(1, "build it", SendMode::Steer))
+                .await
+                .expect("the session is open");
+            started.notified().await;
+            for command in [
+                send_as(1001, 7, "first", Vec::new(), SendMode::Now),
+                send_as(1002, 8, "second", Vec::new(), SendMode::Now),
+                send_as(1003, 8, "and this", Vec::new(), SendMode::Steer),
+            ] {
+                tx.send(command).await.expect("the session is open");
+            }
+            let seen = events_until(&mut rx, 2).await;
+            script.close();
+            drop(tx);
+            seen
+        };
+        let session = run_live(&mut agent, &mut history, None, &events, &mut inbox);
+        let (_, seen) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .expect("both runs end within a second");
+
+        assert_eq!(
+            run_ends(&seen).0,
+            [TurnEndReason::Cancelled, TurnEndReason::EndTurn]
+        );
+        let (_, state, reason) = state_of(&seen, 1001);
+        assert_eq!(
+            (state, reason),
+            (MessageState::Dropped, Some(DropReason::Cancelled))
+        );
+        assert!(state_of(&seen, 1002).0 < state_of(&seen, 1003).0);
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(
+            requests[1][3..],
+            [
+                (Role::User, "second".to_string()),
+                (Role::User, "and this".to_string()),
+            ],
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_after_a_now_message_drops_it() {
+        let (tx, mut inbox) = channel();
+        let (registry, started) = slow_registry();
+        let script = Script::new(vec![tool_reply("c1", "slow")], Vec::new(), tx.clone());
+        let mut history = Vec::new();
+        let mut agent = Agent::new(&script, &registry, config(), CancellationToken::new());
+        let (events, mut rx) = mpsc::channel(256);
+
+        let driver = async {
+            tx.send(send(1, "build it", SendMode::Steer))
+                .await
+                .expect("the session is open");
+            started.notified().await;
+            tx.send(send_as(1001, 7, "never", Vec::new(), SendMode::Now))
+                .await
+                .expect("the session is open");
+            tx.send(Command::Cancel { client: 7 })
+                .await
+                .expect("the session is open");
+            script.close();
+            drop(tx);
+        };
+        let session = run_live(&mut agent, &mut history, None, &events, &mut inbox);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(session, driver)
+        })
+        .await
+        .expect("the session ends");
+
+        let seen = taken(&mut rx);
+        let (_, state, reason) = state_of(&seen, 1001);
+        assert_eq!(
+            (state, reason),
+            (MessageState::Dropped, Some(DropReason::Cancelled))
+        );
+        assert_eq!(run_ends(&seen).0, [TurnEndReason::Cancelled]);
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_now_message_stops_another_run_before_its_first_request() {
+        let (tx, mut inbox) = channel();
+        let script = Script::new(vec![text_reply("done")], Vec::new(), tx.clone());
+        let registry = registry();
+        let mut history = vec![Message::user("an open turn")];
+        let mut agent = Agent::new(&script, &registry, config(), CancellationToken::new());
+        let (events, mut rx) = mpsc::channel(256);
+        let command = send(1, "do this instead", SendMode::Now);
+        agent
+            .idle(command, &mut history, &mut None, &mut inbox, &events)
+            .await;
+
+        agent
+            .run_with_inbox(&mut history, None, &events, &mut inbox)
+            .await;
+        assert!(
+            script.requests().is_empty(),
+            "no request before the message"
+        );
+        assert_eq!(run_ends(&taken(&mut rx)).0, [TurnEndReason::Cancelled]);
+
+        script.close();
+        drop(tx);
+        run_live(&mut agent, &mut history, None, &events, &mut inbox).await;
+        assert_eq!(
+            script.requests()[0].last(),
+            Some(&(Role::User, "do this instead".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_reaches_a_running_tool_at_once() {
+        let (tx, mut inbox) = channel();
+        let (registry, started) = slow_registry();
         let script = Script::new(vec![tool_reply("c1", "slow")], Vec::new(), tx.clone());
         let mut history = Vec::new();
         let mut agent = Agent::new(&script, &registry, config(), CancellationToken::new());

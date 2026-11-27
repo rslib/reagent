@@ -642,6 +642,100 @@ async fn a_cancel_from_stdin_ends_the_run() {
 }
 
 #[tokio::test]
+async fn a_now_send_from_stdin_stops_the_turn_and_runs_before_the_queue() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let state = state();
+    let mut server = serve(vec![
+        call_reply("bash", r#"{"command":"sleep 30"}"#),
+        http_reply("now done"),
+        http_reply("queued done"),
+    ])
+    .await;
+    let config = anthropic_config(tmp.path(), &server.base).await;
+    let mut run = start(
+        state.path(),
+        tmp.path(),
+        &config,
+        &["--json", "--commands", "--model", "one/m", "-p", "go"],
+    )
+    .await;
+    run.until("\"tool_start\"").await;
+    let mut ids = Vec::new();
+    for (id, text, mode) in [
+        (1, "queued text", "queue"),
+        (2, "steer text", "steer"),
+        (3, "now text", "now"),
+    ] {
+        run.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"send","params":{{"text":"{text}","mode":"{mode}"}}}}"#
+        ))
+        .await;
+        let answer = run.until(&format!("\"id\":{id},")).await;
+        let answer: Value = serde_json::from_str(&answer).expect("the answer is JSON");
+        let disposition = if mode == "now" { "started" } else { "queued" };
+        assert_eq!(answer["result"]["disposition"], disposition, "{answer}");
+        ids.push(
+            answer["result"]["message_id"]
+                .as_u64()
+                .expect("the answer names the message"),
+        );
+    }
+    run.close_stdin();
+    let (status, out) = run.finish_soon().await;
+    assert_eq!(status.code(), Some(0), "{out}");
+
+    let [queued, steer, now] = ids[..] else {
+        panic!("three ids: {ids:?}");
+    };
+    let seen: Vec<String> = out
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|line| match line["type"].as_str()? {
+            "run_end" => Some(format!("run_end {}", line["reason"].as_str()?)),
+            "message_state" => {
+                let id = line["message_id"].as_u64()?;
+                let name = [(queued, "queued"), (steer, "steer"), (now, "now")]
+                    .iter()
+                    .find(|(known, _)| *known == id)
+                    .map_or("task", |(_, name)| *name);
+                Some(format!("{name} {}", line["state"].as_str()?))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "task landed",
+            "steer dropped",
+            "run_end cancelled",
+            "now landed",
+            "run_end end_turn",
+            "queued landed",
+            "run_end end_turn",
+        ],
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|line| {
+                line["type"] == "user_message"
+                    && line["message_id"].as_u64() == Some(now)
+                    && line["mode"] == "now"
+            }),
+        "{out}"
+    );
+    server.body().await;
+    let now_request = server.body().await;
+    assert!(now_request.contains("now text"), "{now_request}");
+    assert!(!now_request.contains("steer text"), "{now_request}");
+    assert!(!now_request.contains("queued text"), "{now_request}");
+    let queued_request = server.body().await;
+    assert!(queued_request.contains("queued text"), "{queued_request}");
+}
+
+#[tokio::test]
 async fn a_bad_line_on_stdin_is_answered_and_the_run_goes_on() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let state = state();

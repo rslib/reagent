@@ -507,6 +507,7 @@ impl Client {
         let mode: &[u8] = match mode {
             Mode::Steer => b",\"mode\":\"steer\"}}",
             Mode::Queue => b",\"mode\":\"queue\"}}",
+            Mode::Now => b",\"mode\":\"now\"}}",
         };
         self.out.extend_from_slice(mode);
         self.out.push(b'\n');
@@ -1953,6 +1954,7 @@ mod tests {
             .send("say \"hi\"\nnow", Mode::Steer)
             .await
             .expect("send");
+        client.send("stop", Mode::Now).await.expect("send now");
         client
             .approve(9, message::AnswerKind::Refuse, Some("no"))
             .await
@@ -1970,7 +1972,7 @@ mod tests {
             .expect("the handshake")
             .expect("the fake worker");
         let mut got = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..7 {
             let line = timeout(WAIT, fake.sent.recv())
                 .await
                 .expect("a request")
@@ -1982,6 +1984,7 @@ mod tests {
             got,
             vec![
                 "Send { text: \"say \\\"hi\\\"\\nnow\", mode: Steer }".to_owned(),
+                "Send { text: \"stop\", mode: Now }".to_owned(),
                 "Approve { id: 9, answer: Refuse, reason: Some(\"no\") }".to_owned(),
                 "Answer { id: 9, answers: Some([[\"sqlite\"], []]) }".to_owned(),
                 "Answer { id: 9, answers: None }".to_owned(),
