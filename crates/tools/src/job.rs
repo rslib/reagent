@@ -422,6 +422,7 @@ impl Job {
             return false;
         }
         state.shown = state.total;
+        state.matched = false;
         if state.end.is_some() {
             state.end_shown = true;
             state.ring = Vec::new();
@@ -623,11 +624,12 @@ impl JobTool {
             fit += 1;
         }
         let (shown, cut) = order.split_at(fit);
-        if !cut.is_empty()
-            && let Some((last, _)) = shown.last()
-        {
-            self.table.after.store(last.id, Ordering::Relaxed);
-        }
+        let last = if cut.is_empty() {
+            0
+        } else {
+            shown.last().map_or(0, |(job, _)| job.id)
+        };
+        self.table.after.store(last, Ordering::Relaxed);
         self.table.others(shown, &mut out);
         (out, cut.iter().map(|(job, _)| job.id).collect())
     }
@@ -1053,6 +1055,84 @@ mod tests {
         assert!(text.starts_with("job 5: matched; running for "), "{text}");
         assert!(text.ends_with("\n1000\nready"), "{text}");
         session.table.stop_all().await;
+    }
+
+    /// A kept match shows once: later waits wait again.
+    #[tokio::test]
+    async fn job_a_kept_match_shows_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        for _ in 0..4 {
+            session.start("seq 1 1000").await;
+        }
+        session.start("seq 1 1000; echo ready; sleep 60").await;
+        let jobs: Vec<Arc<Job>> = session.table.lock().to_vec();
+        let all = 3893 + "ready\n".len() as u64;
+        for _ in 0..500 {
+            if jobs[..4].iter().all(|job| !job.running()) && jobs[4].lock().total == all {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let first = session
+            .wait(serde_json::json!({ "until": "^ready$", "wait_s": 10 }))
+            .await;
+        assert!(!first.content.contains("job 5: "), "{}", first.content);
+        let second = session.wait(serde_json::json!({ "wait_s": 0 })).await;
+        assert!(
+            second.content.starts_with("job 5: matched; running for "),
+            "{}",
+            second.content
+        );
+        let mut lines = Vec::new();
+        for args in [
+            serde_json::json!({ "wait_s": 1 }),
+            serde_json::json!({ "id": 5, "wait_s": 1 }),
+            serde_json::json!({ "until": "^never$", "wait_s": 1 }),
+        ] {
+            let begun = std::time::Instant::now();
+            let output = session.wait(args).await;
+            lines.push((begun.elapsed(), output.content.to_string()));
+        }
+        session.table.stop_all().await;
+        for (waited, text) in &lines {
+            assert!(
+                *waited >= Duration::from_secs(1) && text.contains("wait ended"),
+                "a shown match came back: {waited:?} {text}"
+            );
+        }
+    }
+
+    /// A kept match stays when the next call watches for another pattern.
+    #[tokio::test]
+    async fn job_a_kept_match_stays_under_another_until() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        for _ in 0..4 {
+            session.start("seq 1 1000").await;
+        }
+        session.start("seq 1 1000; echo ready; sleep 60").await;
+        let jobs: Vec<Arc<Job>> = session.table.lock().to_vec();
+        let all = 3893 + "ready\n".len() as u64;
+        for _ in 0..500 {
+            if jobs[..4].iter().all(|job| !job.running()) && jobs[4].lock().total == all {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let first = session
+            .wait(serde_json::json!({ "until": "^ready$", "wait_s": 10 }))
+            .await;
+        assert!(!first.content.contains("job 5: "), "{}", first.content);
+        let second = session
+            .wait(serde_json::json!({ "until": "^never$", "wait_s": 2 }))
+            .await;
+        session.table.stop_all().await;
+        assert!(
+            second.content.starts_with("job 5: matched; running for "),
+            "{}",
+            &second.content[..second.content.len().min(60)]
+        );
     }
 
     /// Jobs that all print take turns under the cap, so lower ids that print
