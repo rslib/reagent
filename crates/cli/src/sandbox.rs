@@ -299,8 +299,10 @@ fn on_path(program: &Path) -> bool {
 }
 
 /// Runs the helper: sandboxes itself and replaces itself with the program, so
-/// the program keeps the helper's pid, signals included. Only a failed exec
-/// comes back, as the reason the sandbox could not start.
+/// the program keeps the helper's pid, signals included. Only an error comes
+/// back: one before the sandbox is on, or a failed exec after it, which with
+/// `--say-started` follows the start line, so the caller takes it as the
+/// program's own output and not as a sandbox that could not start.
 pub fn helper(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     // `exec` never returns on success, so the error is all that comes back.
     let error = match run(args) {

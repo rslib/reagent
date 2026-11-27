@@ -261,6 +261,7 @@ impl Bash {
             Err(output) => return Ran::plain(output),
         };
         let mut collect = Collect::default();
+        let asked_ms = timeout_ms;
         let mut timeout_ms = timeout_ms;
         // Through a launcher, the helper's word that it could not start counts
         // only before it writes [`STARTED`], so a command cannot write it and
@@ -296,7 +297,9 @@ impl Bash {
             }
         }
         let Drained {
-            outcome, pipe_held, ..
+            mut outcome,
+            pipe_held,
+            ..
         } = drain(
             &mut child,
             &group,
@@ -306,6 +309,11 @@ impl Bash {
             Some(cancel),
         )
         .await;
+        // The text names the time the call asked for, not what the handover
+        // left of it.
+        if let Outcome::TimedOut(ms) = &mut outcome {
+            *ms = asked_ms;
+        }
         collect.spill.flush().await;
 
         // The writes of this call, so a test never reads another call's count.
@@ -1842,8 +1850,51 @@ mod tests {
             begun.elapsed(),
             output.content
         );
-        assert!(output.content.contains("timed out"), "{}", output.content);
+        assert!(
+            output
+                .content
+                .ends_with("timed out after 400 ms; the command was killed"),
+            "{}",
+            output.content
+        );
         assert!(!bash.disabled.load(Ordering::Relaxed));
+    }
+
+    /// A launcher that writes more than the handover holds before it exits
+    /// like a helper that could not start is not taken at its word.
+    #[tokio::test]
+    async fn a_long_unavailable_text_is_not_taken_as_a_failed_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = "printf 'reagent: sandbox unavailable: ' >&2\n\
+                      head -c 5000 /dev/zero | tr '\\0' r >&2\nexit 125";
+        let bash = tool(&tmp).with_launcher(fake_launcher(&tmp, script, Fallback::Auto).await);
+        let output = bash
+            .run(r#"{"command":"echo hi"}"#, &CancellationToken::new())
+            .await;
+        assert!(
+            output.content.ends_with("exit code: 125"),
+            "{}",
+            output.content
+        );
+        assert!(!bash.disabled.load(Ordering::Relaxed));
+    }
+
+    /// A cancel while the launcher starts gives the same object as a cancel
+    /// while the command runs.
+    #[tokio::test]
+    async fn a_cancel_in_the_handover_returns_the_bash_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bash = tool(&tmp).with_launcher(fake_launcher(&tmp, "sleep 30", Fallback::Auto).await);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+        let output = bash.run(r#"{"command":"echo hi"}"#, &cancel).await;
+        assert_eq!(output.content.as_ref(), "cancelled; the command was killed");
+        let object = output.object.as_ref().expect("the bash object");
+        assert_eq!(object.fields["exit_code"], serde_json::Value::Null);
     }
 
     #[tokio::test]
