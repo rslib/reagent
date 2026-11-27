@@ -2748,6 +2748,12 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
         if inside(path) {
             continue;
         }
+        // A flag is text, so a name that is not UTF-8 would reach the helper
+        // as another name.
+        let Some(text) = path.to_str() else {
+            skip(path, "its name is not UTF-8");
+            continue;
+        };
         flags.push(
             if *exists {
                 "--write-resolved"
@@ -2756,7 +2762,7 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
             }
             .to_string(),
         );
-        flags.push(path.to_string_lossy().into_owned());
+        flags.push(text.to_owned());
     }
     flags
 }
@@ -3380,6 +3386,18 @@ mod tests {
                 work.to_string_lossy().into_owned()
             ]
         );
+    }
+
+    /// A name that is not UTF-8 is left out, not sent on as another name.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandbox_write_folders_leave_out_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = canonical(tmp.path()).expect("canonical");
+        let odd = root.join(std::ffi::OsStr::from_bytes(b"a\xff"));
+        tokio::fs::create_dir(&odd).await.expect("make folder");
+        assert_eq!(write_args(&root, &[odd]), Vec::<String>::new());
     }
 
     /// A planted `build -> /` is caught whatever the order of the entries,
