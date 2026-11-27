@@ -93,6 +93,8 @@ mod tests {
                 stream_usage: true,
                 replay_reasoning: true,
                 tool_choice_none: true,
+                preserve_thinking: crate::providers::PreservedThinking::Off,
+                preserve_thinking_models: crate::providers::Models::Any,
             }
         );
     }

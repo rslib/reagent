@@ -85,6 +85,19 @@ pub enum ReasoningField {
     EffortObject,
 }
 
+/// The request field that keeps earlier reasoning in the model's context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreservedThinking {
+    /// No field.
+    #[default]
+    Off,
+    /// `"thinking":{"clear_thinking":false}`.
+    Thinking,
+    /// `"chat_template_kwargs":{"clear_thinking":false}`.
+    ChatTemplateKwargs,
+}
+
 /// How an endpoint differs from the plain wire.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +121,12 @@ pub struct Compat {
     /// Whether the endpoint takes `tool_choice` `none`; an endpoint that does
     /// not gets no field, and the loop's own ban still holds.
     pub tool_choice_none: bool,
+    /// The field that asks the endpoint to keep earlier reasoning. Only the
+    /// chat wire sends it, and only while reasoning is on and the model is in
+    /// `preserve_thinking_models`.
+    pub preserve_thinking: PreservedThinking,
+    /// The models that get `preserve_thinking`.
+    pub preserve_thinking_models: Models,
 }
 
 impl Compat {
@@ -120,6 +139,8 @@ impl Compat {
         stream_usage: true,
         replay_reasoning: true,
         tool_choice_none: true,
+        preserve_thinking: PreservedThinking::Off,
+        preserve_thinking_models: Models::Any,
     };
 }
 
@@ -140,6 +161,11 @@ pub struct CompatOverride {
     /// The word the endpoint takes for reasoning off; an empty word leaves the
     /// field out.
     pub reasoning_off: Option<String>,
+    /// The field that keeps earlier reasoning.
+    pub preserve_thinking: Option<PreservedThinking>,
+    /// The model id prefix that gets the field; an empty prefix takes every
+    /// model.
+    pub preserve_thinking_models: Option<String>,
 }
 
 impl CompatOverride {
@@ -159,6 +185,13 @@ impl CompatOverride {
             stream_usage: base.stream_usage,
             replay_reasoning: base.replay_reasoning,
             tool_choice_none: base.tool_choice_none,
+            preserve_thinking: self.preserve_thinking.unwrap_or(base.preserve_thinking),
+            preserve_thinking_models: match self.preserve_thinking_models {
+                // Leaked like `reasoning_off`, for the same reason.
+                Some(prefix) if !prefix.is_empty() => Models::Prefix(String::leak(prefix)),
+                Some(_) => Models::Any,
+                None => base.preserve_thinking_models,
+            },
         }
     }
 }
@@ -697,6 +730,61 @@ mod tests {
             ..CompatOverride::default()
         };
         assert_eq!(empty.apply(base).reasoning_off, None);
+    }
+
+    #[test]
+    fn preserved_thinking_is_off_on_every_preset_route() {
+        for preset in ALL {
+            for route in preset.routes {
+                assert_eq!(
+                    route.compat.preserve_thinking,
+                    PreservedThinking::Off,
+                    "{} {}",
+                    preset.name,
+                    route.name
+                );
+            }
+        }
+        assert_eq!(Compat::DEFAULT.preserve_thinking, PreservedThinking::Off);
+    }
+
+    #[test]
+    fn preserved_thinking_override_reads_a_mode_and_a_model_prefix() {
+        let set: CompatOverride = serde_json::from_str(
+            r#"{"preserve_thinking":"chat_template_kwargs","preserve_thinking_models":"glm-"}"#,
+        )
+        .unwrap();
+        let compat = set.apply(Compat::DEFAULT);
+        assert_eq!(
+            compat.preserve_thinking,
+            PreservedThinking::ChatTemplateKwargs
+        );
+        assert!(compat.preserve_thinking_models.matches("glm-4.7"));
+        assert!(!compat.preserve_thinking_models.matches("kimi-k2"));
+        let thinking: CompatOverride =
+            serde_json::from_str(r#"{"preserve_thinking":"thinking"}"#).unwrap();
+        let compat = thinking.apply(Compat::DEFAULT);
+        assert_eq!(compat.preserve_thinking, PreservedThinking::Thinking);
+        assert_eq!(compat.preserve_thinking_models, Models::Any);
+        assert!(serde_json::from_str::<CompatOverride>(r#"{"preserve_thinking":"on"}"#).is_err());
+    }
+
+    #[test]
+    fn preserved_thinking_override_left_out_keeps_the_base() {
+        let base = Compat {
+            preserve_thinking: PreservedThinking::Thinking,
+            preserve_thinking_models: Models::Prefix("glm-"),
+            ..Compat::DEFAULT
+        };
+        let none: CompatOverride = serde_json::from_str("{}").unwrap();
+        assert_eq!(none.apply(base), base);
+        let empty: CompatOverride =
+            serde_json::from_str(r#"{"preserve_thinking_models":""}"#).unwrap();
+        assert_eq!(
+            empty.apply(base).preserve_thinking_models,
+            Models::Any,
+            "an empty prefix takes every model"
+        );
     }
 
     #[test]

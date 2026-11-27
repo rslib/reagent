@@ -20,7 +20,8 @@ pub mod types;
 pub use http::check_header;
 pub use key::Credential;
 pub use providers::{
-    Auth, Compat, CompatOverride, MaxTokensField, Models, Preset, ReasoningField, Route, Wire,
+    Auth, Compat, CompatOverride, MaxTokensField, Models, PreservedThinking, Preset,
+    ReasoningField, Route, Wire,
 };
 
 pub use types::{

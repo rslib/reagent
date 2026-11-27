@@ -14,7 +14,7 @@ use crate::Error;
 use crate::http::ExtraHeaders;
 use crate::key::Credential;
 use crate::openai::{BodyCache, BodyParts, JsonStr};
-use crate::providers::{Compat, MaxTokensField, ReasoningField};
+use crate::providers::{Compat, MaxTokensField, PreservedThinking, ReasoningField};
 use crate::request_images::{NO_IMAGES, data_url};
 use crate::types::{
     AssistantMessage, Content, Image, Message, Reasoning, Role, StopReason, Text, ToolResult,
@@ -444,6 +444,18 @@ impl RequestBuilder {
                             }
                         }
                     }
+                }
+            }
+        }
+        let reasoning_on = reasoning.is_none_or(|text| !Reasoning::parse(text).is_off());
+        if reasoning_on && compat.preserve_thinking_models.matches(model) {
+            match compat.preserve_thinking {
+                PreservedThinking::Off => {}
+                PreservedThinking::Thinking => {
+                    out.put_slice(b",\"thinking\":{\"clear_thinking\":false}");
+                }
+                PreservedThinking::ChatTemplateKwargs => {
+                    out.put_slice(b",\"chat_template_kwargs\":{\"clear_thinking\":false}");
                 }
             }
         }
@@ -1594,6 +1606,7 @@ mod tests {
 
     use super::*;
     use crate::Request;
+    use crate::providers::Models;
 
     const PROVIDER: &str = "openai-chat";
 
@@ -2086,6 +2099,118 @@ mod tests {
             },
         );
         std::str::from_utf8(builder.head()).unwrap().to_string()
+    }
+
+    /// A compat that keeps earlier reasoning with `mode` for the GLM ids.
+    fn preserving(mode: PreservedThinking) -> Compat {
+        Compat {
+            preserve_thinking: mode,
+            preserve_thinking_models: Models::Prefix("glm-"),
+            ..Compat::DEFAULT
+        }
+    }
+
+    /// The head one request for `model` over `reasoning` sends under `compat`.
+    fn head_with(model: &str, reasoning: Option<&str>, compat: Compat) -> String {
+        let builder = RequestBuilder::with_compat(model, 1024, None, reasoning, &[], compat);
+        std::str::from_utf8(builder.head()).unwrap().to_string()
+    }
+
+    const CLEAR_THINKING_OFF: &str = r#""clear_thinking":false"#;
+
+    #[test]
+    fn preserved_thinking_object_is_in_the_head_for_a_matching_model() {
+        let head = head_with(
+            "glm-4.7",
+            Some("high"),
+            preserving(PreservedThinking::Thinking),
+        );
+        assert!(
+            head.contains(r#","thinking":{"clear_thinking":false}"#),
+            "{head}"
+        );
+        assert!(!head.contains("chat_template_kwargs"), "{head}");
+        assert!(!head.contains(r#""type""#), "{head}");
+        assert!(serde_json::from_str::<serde_json::Value>(&format!("{head}]}}")).is_ok());
+    }
+
+    #[test]
+    fn preserved_thinking_template_kwargs_is_in_the_head_for_a_matching_model() {
+        let head = head_with(
+            "glm-4.7",
+            Some("high"),
+            preserving(PreservedThinking::ChatTemplateKwargs),
+        );
+        assert!(
+            head.contains(r#","chat_template_kwargs":{"clear_thinking":false}"#),
+            "{head}"
+        );
+        assert!(!head.contains(r#""thinking":"#), "{head}");
+        assert!(serde_json::from_str::<serde_json::Value>(&format!("{head}]}}")).is_ok());
+    }
+
+    #[test]
+    fn preserved_thinking_is_in_the_head_when_no_level_is_set() {
+        let head = head_with("glm-4.7", None, preserving(PreservedThinking::Thinking));
+        assert!(head.contains(CLEAR_THINKING_OFF), "{head}");
+    }
+
+    #[test]
+    fn preserved_thinking_is_absent_for_a_model_that_does_not_match() {
+        for mode in [
+            PreservedThinking::Thinking,
+            PreservedThinking::ChatTemplateKwargs,
+        ] {
+            let head = head_with("kimi-k2", Some("high"), preserving(mode));
+            assert!(!head.contains("clear_thinking"), "{head}");
+        }
+    }
+
+    #[test]
+    fn preserved_thinking_is_absent_with_reasoning_off() {
+        for mode in [
+            PreservedThinking::Thinking,
+            PreservedThinking::ChatTemplateKwargs,
+        ] {
+            let head = head_with("glm-4.7", Some("off"), preserving(mode));
+            assert!(!head.contains("clear_thinking"), "{head}");
+            assert!(!head.contains("thinking"), "{head}");
+        }
+    }
+
+    #[test]
+    fn preserved_thinking_is_absent_without_an_override() {
+        let head = head_with("glm-4.7", Some("high"), Compat::DEFAULT);
+        assert!(!head.contains("clear_thinking"), "{head}");
+        let off = Compat {
+            preserve_thinking_models: Models::Any,
+            ..Compat::DEFAULT
+        };
+        let head = head_with("glm-4.7", Some("high"), off);
+        assert!(!head.contains("clear_thinking"), "{head}");
+    }
+
+    #[test]
+    fn preserved_thinking_leaves_the_message_bytes_alone() {
+        let messages = mixed_messages();
+        let tail = |compat: Compat, model: &str, reasoning: Option<&str>| {
+            let builder =
+                RequestBuilder::with_compat(model, 1024, Some("sys"), reasoning, &[], compat);
+            let body = builder.body(&messages);
+            body[builder.head().len()..].to_vec()
+        };
+        let plain = tail(Compat::DEFAULT, "glm-4.7", Some("high"));
+        for mode in [
+            PreservedThinking::Thinking,
+            PreservedThinking::ChatTemplateKwargs,
+        ] {
+            assert_eq!(tail(preserving(mode), "glm-4.7", Some("high")), plain);
+            assert_eq!(tail(preserving(mode), "kimi-k2", Some("high")), plain);
+            assert_eq!(
+                tail(preserving(mode), "glm-4.7", Some("off")),
+                tail(Compat::DEFAULT, "glm-4.7", Some("off"))
+            );
+        }
     }
 
     #[test]

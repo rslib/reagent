@@ -855,6 +855,7 @@ fn resolve_compat(
                 max_tokens_field: Some(field),
                 reasoning_field: None,
                 reasoning_off: None,
+                ..CompatOverride::default()
             }
             .apply(Compat::DEFAULT);
             // A header costs another server nothing, and a proxy in front of
