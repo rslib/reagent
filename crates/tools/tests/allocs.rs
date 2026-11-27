@@ -291,7 +291,7 @@ fn perf_capture_eight_megabytes_does_not_allocate_per_chunk() {
 const JOB_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The most blocks one background start and one `job` wait on 8 MiB of
-/// output may allocate: 545 to 546 measured in this build on macOS arm64, around
+/// output may allocate: 545 to 551 measured in this build on macOS arm64, around
 /// the spawn, the spill writes, the pipes and the pump task. A copy per chunk
 /// measured 1028 to 1044.
 const JOB_BLOCKS: u64 = 600;

@@ -265,6 +265,89 @@ struct State {
     matched: bool,
     /// The partial last line, for a match split across reads.
     carry: Vec<u8>,
+    /// Whether the ring's first byte is inside a line, as the ring dropped
+    /// the bytes before it.
+    front_cut: bool,
+    /// Whether the scan for `until` drops bytes up to the next line end, as
+    /// it starts inside a line whose start the ring no longer holds.
+    skip: bool,
+}
+
+impl State {
+    /// Takes one chunk of output into the ring and the `until` match, and
+    /// says whether a line matched just now.
+    fn take(&mut self, chunk: &[u8]) -> bool {
+        self.total += chunk.len() as u64;
+        if let Some(byte) = dropped_last(&self.ring, chunk) {
+            self.front_cut = byte != b'\n';
+        }
+        bash::push_tail(&mut self.ring, chunk, CAP);
+        let Some(until) = &self.until else {
+            return false;
+        };
+        if self.matched {
+            return false;
+        }
+        let mut bytes = chunk;
+        if self.skip {
+            let Some(at) = memchr::memchr(b'\n', bytes) else {
+                return false;
+            };
+            self.skip = false;
+            bytes = &bytes[at + 1..];
+        }
+        if scan_lines(until, &mut self.carry, bytes) {
+            self.matched = true;
+            return true;
+        }
+        false
+    }
+
+    /// Starts looking for `until`, first in what no result has shown yet,
+    /// from the start of the line an earlier result may have cut. Returns
+    /// true when some of that output left the ring, so the scan cannot see
+    /// it all and the wait should end now.
+    fn watch(&mut self, until: &Regex) -> bool {
+        self.carry.clear();
+        let new = self.total - self.shown;
+        let unseen = new.min(self.ring.len() as u64) as usize;
+        let start = self.ring.len() - unseen;
+        self.skip = false;
+        let line = match memchr::memrchr(b'\n', &self.ring[..start]) {
+            Some(at) => at + 1,
+            None if self.front_cut => match memchr::memchr(b'\n', &self.ring[start..]) {
+                Some(at) => start + at + 1,
+                None => {
+                    self.skip = true;
+                    self.ring.len()
+                }
+            },
+            None => 0,
+        };
+        self.matched |= scan_lines(until, &mut self.carry, &self.ring[line..]);
+        self.until = Some(until.clone());
+        new > self.ring.len() as u64
+    }
+}
+
+/// The byte just before the ring's new front when [`bash::push_tail`] with
+/// [`CAP`] drops bytes to take `chunk`, else `None`.
+fn dropped_last(ring: &[u8], chunk: &[u8]) -> Option<u8> {
+    let combined = ring.len() + chunk.len();
+    let kept = if chunk.len() >= CAP {
+        CAP
+    } else {
+        combined.min(2 * CAP)
+    };
+    let dropped = combined - kept;
+    if dropped == 0 {
+        return None;
+    }
+    Some(if dropped <= ring.len() {
+        ring[dropped - 1]
+    } else {
+        chunk[dropped - 1 - ring.len()]
+    })
 }
 
 /// Who stopped a job.
@@ -314,15 +397,7 @@ impl Job {
 
     /// Takes one chunk of output into the ring and the `until` match.
     fn take(&self, chunk: &[u8], changed: &Notify) {
-        let mut guard = self.lock();
-        let state = &mut *guard;
-        state.total += chunk.len() as u64;
-        bash::push_tail(&mut state.ring, chunk, CAP);
-        if let Some(until) = &state.until
-            && !state.matched
-            && scan_lines(until, &mut state.carry, chunk)
-        {
-            state.matched = true;
+        if self.lock().take(chunk) {
             changed.notify_waiters();
         }
     }
@@ -336,18 +411,10 @@ impl Job {
         });
     }
 
-    /// Starts looking for `until` in new output, first in what no result has
-    /// shown yet, from the start of the line an earlier result may have cut.
-    /// A match an earlier call kept stays.
-    fn watch(&self, until: &Regex) {
-        let mut guard = self.lock();
-        let state = &mut *guard;
-        state.carry.clear();
-        let unseen = (state.total - state.shown).min(state.ring.len() as u64) as usize;
-        let start = state.ring.len() - unseen;
-        let line = memchr::memrchr(b'\n', &state.ring[..start]).map_or(0, |at| at + 1);
-        state.matched |= scan_lines(until, &mut state.carry, &state.ring[line..]);
-        state.until = Some(until.clone());
+    /// Starts looking for `until` in new output; see [`State::watch`]. A
+    /// match an earlier call kept stays.
+    fn watch(&self, until: &Regex) -> bool {
+        self.lock().watch(until)
     }
 
     /// Stops looking for `until`. A match stays until a result shows the job.
@@ -355,6 +422,7 @@ impl Job {
         let mut state = self.lock();
         state.until = None;
         state.carry = Vec::new();
+        state.skip = false;
     }
 
     /// Whether output came that no result has shown.
@@ -571,7 +639,12 @@ impl JobTool {
             let notified = self.table.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if wait.is_zero() || targets.iter().any(|job| job.settled()) {
+            // Output the ring dropped cannot be scanned, so the wait shows it
+            // now and a later wait scans what comes after it.
+            if wait.is_zero()
+                || watching.as_ref().is_some_and(|watching| watching.blind)
+                || targets.iter().any(|job| job.settled())
+            {
                 break Why::Now;
             }
             tokio::select! {
@@ -642,14 +715,17 @@ impl JobTool {
 /// as matched.
 struct Watching<'a> {
     jobs: &'a [Arc<Job>],
+    /// Whether output no result showed left a ring before the scan.
+    blind: bool,
 }
 
 impl<'a> Watching<'a> {
     fn new(jobs: &'a [Arc<Job>], until: &Regex) -> Self {
+        let mut blind = false;
         for job in jobs {
-            job.watch(until);
+            blind |= job.watch(until);
         }
-        Self { jobs }
+        Self { jobs, blind }
     }
 }
 
@@ -1201,6 +1277,9 @@ mod tests {
             .await;
         let first = Arc::clone(&session.table.lock()[0]);
         printed(&first, "listening\n".len() as u64).await;
+        // Held as a writing pump would, so the call waits at the report.
+        let second = Arc::clone(&session.table.lock()[1]);
+        let held = second.spill.lock().await;
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
         tokio::spawn(async move {
@@ -1208,6 +1287,8 @@ mod tests {
             trigger.cancel();
         });
         let dropped = batch_run(&session, r#"{"wait_s":30}"#, &cancel).await;
+        assert!(dropped.is_none(), "the call was not dropped");
+        drop(held);
         let next = session
             .wait(serde_json::json!({ "id": 1, "wait_s": 0 }))
             .await;
@@ -1224,6 +1305,100 @@ mod tests {
             dropped.map(|output| output.content),
             next.content
         );
+    }
+
+    /// Pushes `lines` of 100 bytes each, then `rest` bytes of one more line
+    /// that ends with a newline, in small reads as a pump takes them.
+    fn push_lines(state: &mut State, lines: usize, rest: usize) {
+        let line = format!("{}\n", "x".repeat(99));
+        for _ in 0..lines {
+            state.take(line.as_bytes());
+        }
+        if rest > 0 {
+            state.take(format!("{}\n", "x".repeat(rest - 1)).as_bytes());
+        }
+    }
+
+    /// `front_cut` says whether the ring starts inside a line, for reads of
+    /// every size, as the whole stream shows.
+    #[test]
+    fn job_ring_front_cut_agrees_with_the_stream() {
+        for sizes in [
+            &[1_usize, 7, 100][..],
+            &[CAP - 1, 3, CAP + 5],
+            &[CAP, 1],
+            &[2 * CAP + 3, 9, 4000],
+            &[5000, 5000, 5000, 5000],
+        ] {
+            let mut state = State::default();
+            let mut stream = Vec::new();
+            for round in 0..40 {
+                let size = sizes[round % sizes.len()];
+                let chunk: Vec<u8> = (0..size)
+                    .map(|at| if (at + round) % 37 == 0 { b'\n' } else { b'x' })
+                    .collect();
+                state.take(&chunk);
+                stream.extend_from_slice(&chunk);
+                assert_eq!(stream.len() as u64, state.total);
+                assert!(stream.ends_with(&state.ring));
+                let front = stream.len() - state.ring.len();
+                let cut = front > 0 && stream[front - 1] != b'\n';
+                if front > 0 {
+                    assert_eq!(state.front_cut, cut, "sizes {sizes:?}, round {round}");
+                }
+            }
+        }
+    }
+
+    /// The ring dropped `not_` from the line `not_ready`, so `^ready$` must
+    /// not match what is left; the dropped bytes were never shown, so the
+    /// wait ends now.
+    #[test]
+    fn job_a_cut_ring_front_invents_no_match() {
+        let until = Regex::new("^ready$").unwrap();
+        let mut state = State::default();
+        state.take(b"not_ready\n");
+        push_lines(&mut state, 163, 78);
+        assert!(state.ring.starts_with(b"ready\n"), "the front is mid-line");
+        assert!(state.watch(&until), "unseen output left the ring");
+        assert!(!state.matched);
+        // The same ring with all but the line's last part shown.
+        state.until = None;
+        state.shown = state.total - state.ring.len() as u64 + 2;
+        assert!(!state.watch(&until));
+        assert!(!state.matched);
+    }
+
+    /// A ring that dropped a whole line starts at a line, so a match on its
+    /// first line counts.
+    #[test]
+    fn job_a_ring_front_at_a_line_start_keeps_its_match() {
+        let until = Regex::new("^ready$").unwrap();
+        let mut state = State::default();
+        state.take(b"abc\n");
+        state.take(b"ready\n");
+        push_lines(&mut state, 163, 78);
+        assert!(state.ring.starts_with(b"ready\n"), "{:?}", &state.ring[..8]);
+        assert!(!state.front_cut);
+        state.shown = state.total - state.ring.len() as u64 + 2;
+        assert!(!state.watch(&until));
+        assert!(state.matched);
+    }
+
+    /// A ring that holds only the end of one long line skips to its end, so
+    /// the next line is the first one tested.
+    #[test]
+    fn job_a_long_cut_line_is_skipped_to_its_end() {
+        let until = Regex::new("^ready$").unwrap();
+        let mut state = State::default();
+        for _ in 0..300 {
+            state.take(&[b'x'; 100]);
+        }
+        assert!(state.front_cut);
+        state.shown = state.total;
+        assert!(!state.watch(&until));
+        assert!(!state.take(b"ready\n"), "the end of the long line");
+        assert!(state.take(b"ready\n"), "a whole line");
     }
 
     /// A line an earlier result split joins its shown part, so `until`
