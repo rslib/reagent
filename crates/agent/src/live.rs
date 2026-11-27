@@ -32,9 +32,10 @@ pub enum SendMode {
     /// Held until the run ends; it starts the next run.
     Queue,
     /// Stops the current turn and starts the next run, ahead of every message
-    /// that waits. It drops the steer messages that wait and an earlier `Now`
-    /// message that no run carries yet, and keeps the queue. With no run open
-    /// it starts one.
+    /// that waits. It drops the steer messages that wait when it arrives and
+    /// an earlier `Now` message that no run carries yet, and keeps the queue.
+    /// A steer that arrives after it joins its run. With no run open it starts
+    /// one.
     Now,
 }
 

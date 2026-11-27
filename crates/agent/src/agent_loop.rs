@@ -368,8 +368,9 @@ impl<'a> Agent<'a> {
     /// conversation after the tool results and before the next request, a
     /// queued message waits for the next run, a cancel ends the turn, a `now`
     /// message ends the turn and waits for the next run and a set changes the
-    /// next request. A run that starts while a `now` message waits ends as
-    /// cancelled before its first request.
+    /// next request. [`crate::live::run_live`] starts a run with the waiting
+    /// `now` message; a caller that starts a run while one still waits gets
+    /// the run cancelled before its first request.
     ///
     /// The commands are read without waiting, so a run makes no extra wakeup
     /// and adds no timer. The run gets a token of its own, a child of the
