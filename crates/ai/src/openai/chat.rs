@@ -2129,6 +2129,7 @@ mod tests {
             head.contains(r#","thinking":{"clear_thinking":false}"#),
             "{head}"
         );
+        assert_eq!(head.matches(r#""thinking":"#).count(), 1, "{head}");
         assert!(!head.contains("chat_template_kwargs"), "{head}");
         assert!(!head.contains(r#""type""#), "{head}");
         assert!(serde_json::from_str::<serde_json::Value>(&format!("{head}]}}")).is_ok());
@@ -2145,6 +2146,7 @@ mod tests {
             head.contains(r#","chat_template_kwargs":{"clear_thinking":false}"#),
             "{head}"
         );
+        assert_eq!(head.matches("chat_template_kwargs").count(), 1, "{head}");
         assert!(!head.contains(r#""thinking":"#), "{head}");
         assert!(serde_json::from_str::<serde_json::Value>(&format!("{head}]}}")).is_ok());
     }
