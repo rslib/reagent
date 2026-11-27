@@ -2695,21 +2695,21 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
             skip(&dir, "it has `..` in it");
             continue;
         }
-        given.push(dir);
+        // Without a trailing `/` or `.`, which would make a link look like
+        // the folder it leads to.
+        given.push(dir.components().collect());
     }
-    // The folders a command may write in, for the planted link test.
-    let mut made: Vec<std::path::PathBuf> = given
-        .iter()
-        .filter_map(|dir| canonical(dir).filter(|dir| dir.is_dir()))
-        .collect();
+    // The folders a command may write in, for the planted link test, built in
+    // order from the run's folder, so a folder that a planted link leads to
+    // never joins it.
+    let mut made: Vec<std::path::PathBuf> = Vec::new();
     if cfg!(target_os = "linux") {
         made.push("/dev".into());
     }
-    let planted = |dir: &std::path::Path| through_a_planted_link(dir, &made);
     // (path, whether it exists now)
     let mut real: Vec<(std::path::PathBuf, bool)> = Vec::new();
     for dir in &given {
-        if planted(dir) {
+        if through_a_planted_link(dir, &made) {
             skip(dir, "a link inside a write folder leads to it");
             continue;
         }
@@ -2727,6 +2727,9 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
                 }
             },
         };
+        if path.1 {
+            made.push(path.0.clone());
+        }
         if !real.iter().any(|(seen, _)| *seen == path.0) {
             real.push(path);
         }
@@ -2819,6 +2822,9 @@ fn later(dir: &std::path::Path) -> Option<std::path::PathBuf> {
         rest.push(at.file_name()?);
         at = at.parent()?;
         if let Some(base) = canonical(at) {
+            if !base.is_dir() {
+                return None;
+            }
             let mut path = base;
             path.extend(rest.iter().rev());
             return Some(path);
@@ -3371,6 +3377,48 @@ mod tests {
             vec![
                 "--write-resolved".to_string(),
                 work.to_string_lossy().into_owned()
+            ]
+        );
+    }
+
+    /// A planted `build -> /` under a trailing slash is caught and does not
+    /// make every other link look planted; a file is no base for a later
+    /// folder.
+    #[tokio::test]
+    async fn sandbox_write_folders_resist_a_planted_root_link() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = canonical(tmp.path()).expect("canonical");
+        let work = root.join("work");
+        let real = root.join("real");
+        for dir in [&work, &real] {
+            tokio::fs::create_dir_all(dir).await.expect("make folder");
+        }
+        tokio::fs::symlink("/", work.join("build"))
+            .await
+            .expect("plant");
+        tokio::fs::symlink(&real, root.join("user-link"))
+            .await
+            .expect("user link");
+        tokio::fs::write(root.join("afile"), "x")
+            .await
+            .expect("file");
+        let flags = write_args(
+            &work,
+            &[
+                work.clone(),
+                "build/".into(),
+                root.join("user-link"),
+                root.join("afile/sub"),
+            ],
+        );
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        assert_eq!(
+            flags,
+            vec![
+                "--write-resolved".to_string(),
+                text(&work),
+                "--write-resolved".to_string(),
+                text(&real),
             ]
         );
     }

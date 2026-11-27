@@ -164,7 +164,11 @@ async fn sandbox_exec_a_missing_program_after_the_start_line_exits_127() {
     }
     let output = Command::new(BIN)
         .args(["--sandbox-exec", "--say-started", "--write"])
-        .arg(tmp.path())
+        .arg(
+            tokio::fs::canonicalize(tmp.path())
+                .await
+                .expect("canonical"),
+        )
         .args(["--", "/nonexistent/program"])
         .output()
         .await
@@ -214,6 +218,36 @@ async fn sandbox_exec_a_write_folder_swapped_for_a_link_opens_nothing() {
     assert!(
         !outside.join("made.txt").exists(),
         "a write went through the planted link: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A command cannot remove its own write folder, so it cannot put a link in
+/// its place for a later run.
+#[tokio::test]
+async fn sandbox_exec_a_write_folder_cannot_be_removed() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tokio::fs::canonicalize(tmp.path())
+        .await
+        .expect("canonical");
+    let probe = helper(&root, "true").await;
+    if unavailable(&probe) {
+        return;
+    }
+    let write = root.join("w");
+    tokio::fs::create_dir_all(&write).await.expect("make");
+    let output = Command::new(BIN)
+        .args(["--sandbox-exec", "--write-resolved"])
+        .arg(&write)
+        .args(["--", "sh", "-c"])
+        .arg(format!("rmdir '{}'", write.display()))
+        .current_dir(&root)
+        .output()
+        .await
+        .expect("the binary runs");
+    assert!(
+        write.is_dir(),
+        "the write folder was removed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -286,7 +320,9 @@ async fn sandbox_exec_keeps_the_helper_pid_on_a_signal() {
 #[tokio::test]
 async fn sandbox_exec_runs_a_program_copied_into_a_write_folder() {
     let tmp = tempfile::tempdir().expect("temp dir");
-    let write = tokio::fs::canonicalize(tmp.path()).await.expect("canonical");
+    let write = tokio::fs::canonicalize(tmp.path())
+        .await
+        .expect("canonical");
     let output = Command::new(BIN)
         .args(["--sandbox-exec", "--write"])
         .arg(&write)
@@ -316,7 +352,11 @@ async fn sandbox_helper_runs_a_program() {
     let tmp = tempfile::tempdir().expect("temp dir");
     let output = Command::new(BIN)
         .args(["--sandbox-exec", "--write"])
-        .arg(tmp.path())
+        .arg(
+            tokio::fs::canonicalize(tmp.path())
+                .await
+                .expect("canonical"),
+        )
         .args(["--", "sh", "-c", "echo hi"])
         .output()
         .await
@@ -407,7 +447,11 @@ async fn perf_helper_runs_a_resolved_shell_without_a_path_search() {
         .args(["--sandbox-exec", "--shell"])
         .arg(&bash)
         .args(["--write"])
-        .arg(tmp.path())
+        .arg(
+            tokio::fs::canonicalize(tmp.path())
+                .await
+                .expect("canonical"),
+        )
         .args(["--", "bash", "-c", "echo hi"])
         .env("PATH", &empty)
         .current_dir(tmp.path())
@@ -445,7 +489,11 @@ async fn perf_helper_a_removed_shell_falls_back_to_the_search() {
         .args(["--sandbox-exec", "--shell"])
         .arg(&gone)
         .args(["--write"])
-        .arg(tmp.path())
+        .arg(
+            tokio::fs::canonicalize(tmp.path())
+                .await
+                .expect("canonical"),
+        )
         .args(["--", "bash", "-c", "echo hi"])
         .env("PATH", tmp.path())
         .current_dir(tmp.path())
@@ -476,7 +524,11 @@ async fn perf_helper_falls_back_to_sh_without_a_resolved_shell() {
         .expect("symlink");
     let output = Command::new(BIN)
         .args(["--sandbox-exec", "--write"])
-        .arg(tmp.path())
+        .arg(
+            tokio::fs::canonicalize(tmp.path())
+                .await
+                .expect("canonical"),
+        )
         .args(["--", "bash", "-c", "echo hi"])
         .env("PATH", tmp.path())
         .current_dir(tmp.path())

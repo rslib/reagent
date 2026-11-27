@@ -415,10 +415,16 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, Failure> 
     reason = "the helper runs before any runtime starts"
 )]
 fn write_folders(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
-    let plain: Vec<PathBuf> = dirs
-        .into_iter()
-        .filter(|dir| std::fs::canonicalize(dir).is_ok_and(|real| real == *dir) && dir.is_dir())
-        .collect();
+    let mut plain: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        // The same bytes: `Path` equality skips `.` parts, and the backends
+        // match the path as written.
+        let same =
+            std::fs::canonicalize(&dir).is_ok_and(|real| real.as_os_str() == dir.as_os_str());
+        if same && dir.is_dir() && !plain.contains(&dir) {
+            plain.push(dir);
+        }
+    }
     plain
         .iter()
         .filter(|dir| {

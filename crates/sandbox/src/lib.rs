@@ -51,13 +51,19 @@ pub fn seatbelt_profile(net: Net<'_>, write: &[PathBuf]) -> Result<String, Strin
         let text = dir
             .to_str()
             .ok_or_else(|| format!("write folder is not UTF-8: {}", dir.display()))?;
-        profile.push_str("(allow file-write* (subpath \"");
+        let mut quoted = String::with_capacity(text.len());
         for ch in text.chars() {
             if ch == '"' || ch == '\\' {
-                profile.push('\\');
+                quoted.push('\\');
             }
-            profile.push(ch);
+            quoted.push(ch);
         }
+        // `subpath` matches the folder itself too, so without the deny a
+        // command could remove it and put a link in its place for a later run.
+        profile.push_str("(allow file-write* (subpath \"");
+        profile.push_str(&quoted);
+        profile.push_str("\"))\n(deny file-write* (literal \"");
+        profile.push_str(&quoted);
         profile.push_str("\"))\n");
     }
     match net {
@@ -194,8 +200,17 @@ fn open_folder(dir: &std::path::Path) -> Option<std::fs::File> {
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dir)
         .ok()?;
-    let reached = std::fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd())).ok()?;
-    (reached == dir).then_some(folder)
+    let reached = match std::fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd())) {
+        Ok(reached) => reached,
+        Err(error) => {
+            eprintln!(
+                "reagent: the sandbox cannot check {} ({error}); it stays read-only",
+                dir.display()
+            );
+            return None;
+        }
+    };
+    (reached.as_os_str() == dir.as_os_str()).then_some(folder)
 }
 
 /// Refuses a new session or process group inside a sandbox, so a child cannot

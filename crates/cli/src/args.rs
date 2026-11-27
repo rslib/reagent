@@ -343,6 +343,7 @@ fn resolve_sandbox(
         .iter()
         .map(|dir| match (dir.strip_prefix("~/"), home) {
             (Some(rest), Some(home)) => home.join(rest),
+            (None, Some(home)) if dir == "~" => home.to_path_buf(),
             _ => PathBuf::from(dir),
         })
         .collect();
@@ -1614,7 +1615,7 @@ mod tests {
 
     #[test]
     fn sandbox_write_folders_expand_a_leading_home() {
-        let table = sandbox_table(Some("on"), &["~/.cache", "/data", "rel"]);
+        let table = sandbox_table(Some("on"), &["~/.cache", "/data", "rel", "~"]);
         let (_, _, _, write) =
             resolve_sandbox(&table, Some(Path::new("/home/u"))).expect("resolves");
         assert_eq!(
@@ -1622,7 +1623,8 @@ mod tests {
             [
                 PathBuf::from("/home/u/.cache"),
                 PathBuf::from("/data"),
-                PathBuf::from("rel")
+                PathBuf::from("rel"),
+                PathBuf::from("/home/u")
             ]
         );
     }
