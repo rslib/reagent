@@ -2699,10 +2699,14 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
         // the folder it leads to.
         given.push(dir.components().collect());
     }
-    // The folders a command may write in, for the planted link test, built in
-    // order from the run's folder, so a folder that a planted link leads to
-    // never joins it.
-    let mut made: Vec<std::path::PathBuf> = Vec::new();
+    // The folders a command may write in, for the planted link test, from
+    // every given entry at once so the order of the entries changes nothing.
+    // A planted link to `/` puts `/` here, which makes every link look
+    // planted: that leaves folders out, never lets one in.
+    let mut made: Vec<std::path::PathBuf> = given
+        .iter()
+        .filter_map(|dir| canonical(dir).filter(|dir| dir.is_dir()))
+        .collect();
     if cfg!(target_os = "linux") {
         made.push("/dev".into());
     }
@@ -2727,9 +2731,6 @@ fn write_args(cwd: &std::path::Path, dirs: &[std::path::PathBuf]) -> Vec<String>
                 }
             },
         };
-        if path.1 {
-            made.push(path.0.clone());
-        }
         if !real.iter().any(|(seen, _)| *seen == path.0) {
             real.push(path);
         }
@@ -3381,46 +3382,42 @@ mod tests {
         );
     }
 
-    /// A planted `build -> /` under a trailing slash is caught and does not
-    /// make every other link look planted; a file is no base for a later
-    /// folder.
+    /// A planted `build -> /` is caught whatever the order of the entries,
+    /// also under a trailing slash, and a file is no base for a later folder.
     #[tokio::test]
-    async fn sandbox_write_folders_resist_a_planted_root_link() {
+    async fn sandbox_write_folders_catch_a_planted_root_link_in_any_order() {
         let tmp = tempfile::tempdir().expect("temp dir");
         let root = canonical(tmp.path()).expect("canonical");
         let work = root.join("work");
-        let real = root.join("real");
-        for dir in [&work, &real] {
+        let data = root.join("data");
+        for dir in [&work, &data] {
             tokio::fs::create_dir_all(dir).await.expect("make folder");
         }
-        tokio::fs::symlink("/", work.join("build"))
+        tokio::fs::symlink("/", data.join("rootlink"))
             .await
             .expect("plant");
-        tokio::fs::symlink(&real, root.join("user-link"))
-            .await
-            .expect("user link");
         tokio::fs::write(root.join("afile"), "x")
             .await
             .expect("file");
-        let flags = write_args(
-            &work,
-            &[
-                work.clone(),
-                "build/".into(),
-                root.join("user-link"),
-                root.join("afile/sub"),
-            ],
-        );
         let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
-        assert_eq!(
-            flags,
-            vec![
-                "--write-resolved".to_string(),
-                text(&work),
-                "--write-resolved".to_string(),
-                text(&real),
-            ]
-        );
+        for dirs in [
+            vec![work.clone(), data.join("rootlink/"), data.clone()],
+            vec![work.clone(), data.clone(), data.join("rootlink")],
+        ] {
+            let mut dirs = dirs;
+            dirs.push(root.join("afile/sub"));
+            let flags = write_args(&work, &dirs);
+            assert!(!flags.contains(&"/".to_string()), "{flags:?}");
+            assert_eq!(
+                flags,
+                vec![
+                    "--write-resolved".to_string(),
+                    text(&work),
+                    "--write-resolved".to_string(),
+                    text(&data),
+                ]
+            );
+        }
     }
 
     #[test]
