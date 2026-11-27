@@ -355,7 +355,12 @@ impl Bash {
             },
         };
         match jobs.start(child, group, pid, early, life_ms).await {
-            Ok(text) => Ran::plain(ToolOutput::ok(text)),
+            Ok(text) => {
+                let mut fields = serde_json::Map::new();
+                fields.insert("exit_code".into(), serde_json::Value::Null);
+                fields.insert("truncated".into(), false.into());
+                Ran::plain(ToolOutput::ok(text).with_object(Object::new(fields).with_tail(0)))
+            }
             Err(text) => Ran::plain(ToolOutput::error(text)),
         }
     }
@@ -1910,6 +1915,37 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines.contains(&"out") && lines.contains(&"err"), "{text}");
         assert!(!text.contains("job started"), "{text}");
+    }
+
+    /// A background start gives a script the object of a foreground run,
+    /// with the start text as its output.
+    #[tokio::test]
+    async fn job_background_start_has_the_bash_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(JobTable::new());
+        let bash = tool(&tmp).with_jobs(Arc::clone(&jobs));
+        let started = bash
+            .run(
+                r#"{"command":"sleep 60","background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        jobs.stop_all().await;
+        assert!(
+            started.content.starts_with("job 1 started"),
+            "{}",
+            started.content
+        );
+        let object = started.object.expect("no object");
+        assert_eq!(
+            object.fields.get("exit_code"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            object.fields.get("truncated"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(object.tail, Some(0));
     }
 
     #[tokio::test]
