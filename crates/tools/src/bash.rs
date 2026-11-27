@@ -788,8 +788,10 @@ impl Spill {
         }
     }
 
-    /// Writes `; ` and where the full output of `total` bytes is to `out`,
-    /// for the text, or nothing when no spill was tried.
+    /// Writes `; ` and where the full output is to `out`, for the text, or
+    /// nothing when no spill was tried. `total` is the bytes pushed to the
+    /// spill, so the text says only the first part is saved when the cap cut
+    /// some.
     pub(crate) fn place(&self, total: u64, out: &mut String) {
         let _ = match self {
             Spill::Open { path, written, .. } | Spill::Closed { path, written }
@@ -806,7 +808,9 @@ impl Spill {
     }
 
     /// The length of the path or error that [`Spill::place`] writes, the
-    /// part of its text that [`NOTE_ROOM`] does not cover.
+    /// part of its text that [`NOTE_ROOM`] does not cover. A lower bound for
+    /// a path that is not UTF-8, which displays longer, at a cost of at most
+    /// one realloc.
     pub(crate) fn path_len(&self) -> usize {
         match self {
             Spill::Open { path, .. } | Spill::Closed { path, .. } => path.as_os_str().len(),

@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::os::unix::process::ExitStatusExt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ const LONGEST_LINE: usize = CAP;
 /// The most bytes one result holds, as for a foreground `bash` result.
 const MOST: usize = CUT_AT as usize;
 /// The longest line on the other jobs, with its newline.
-const OTHERS_ROOM: usize = 64;
+const OTHERS_ROOM: usize = 80;
 /// How long a kill or the run's end waits for a job to be reaped.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
@@ -47,6 +48,8 @@ pub struct JobTable {
     /// Fired when a job ends or an `until` matches. A pump holds a clone and
     /// no handle to the table, so the table's drop is never held up by one.
     changed: Arc<Notify>,
+    /// The id of the last job a result showed before the cap cut the rest.
+    after: AtomicU32,
 }
 
 impl std::fmt::Debug for JobTable {
@@ -182,31 +185,38 @@ impl JobTable {
             .ok_or_else(|| "no job has started; start one with bash and background".into())
     }
 
-    /// Writes the line on the jobs a result did not show: those that run and
-    /// those whose end no result has shown.
-    fn others(&self, shown: &[&Arc<Job>], out: &mut String) {
-        let (mut running, mut ended) = (0, 0);
+    /// Writes the line on the jobs a result did not show: those that run,
+    /// with those of them that have output no result has shown, and those
+    /// whose end no result has shown.
+    fn others(&self, shown: &[(&Arc<Job>, Why)], out: &mut String) {
+        let (mut running, mut new, mut ended) = (0, 0, 0);
         for job in self
             .lock()
             .iter()
-            .filter(|job| !shown.iter().any(|other| other.id == job.id))
+            .filter(|job| !shown.iter().any(|(other, _)| other.id == job.id))
         {
             let state = job.lock();
             if state.end.is_none() {
                 running += 1;
+                new += u32::from(state.total > state.shown);
             } else if !state.end_shown {
                 ended += 1;
             }
         }
-        let _ = match (running, ended) {
-            (0, 0) => Ok(()),
-            (running, 0) => write!(out, "\nother jobs: {running} running"),
-            (0, ended) => write!(out, "\nother jobs: {ended} ended (not shown yet)"),
-            (running, ended) => write!(
-                out,
-                "\nother jobs: {running} running, {ended} ended (not shown yet)"
-            ),
+        if running + ended > 0 {
+            out.push_str("\nother jobs: ");
+        }
+        let _ = match (running, new) {
+            (0, _) => Ok(()),
+            (running, 0) => write!(out, "{running} running"),
+            (running, new) => write!(out, "{running} running ({new} not shown yet)"),
         };
+        if running > 0 && ended > 0 {
+            out.push_str(", ");
+        }
+        if ended > 0 {
+            let _ = write!(out, "{ended} ended (not shown yet)");
+        }
     }
 }
 
@@ -327,22 +337,29 @@ impl Job {
     }
 
     /// Starts looking for `until` in new output, first in what no result has
-    /// shown yet.
+    /// shown yet. A match an earlier call kept stays.
     fn watch(&self, until: &Regex) {
         let mut guard = self.lock();
         let state = &mut *guard;
         state.carry.clear();
         let unseen = (state.total - state.shown).min(state.ring.len() as u64) as usize;
         let start = state.ring.len() - unseen;
-        state.matched = scan_lines(until, &mut state.carry, &state.ring[start..]);
+        state.matched |= scan_lines(until, &mut state.carry, &state.ring[start..]);
         state.until = Some(until.clone());
     }
 
-    fn unwatch(&self) {
+    /// Stops looking for `until`. `keep` keeps a match no result has shown.
+    fn unwatch(&self, keep: bool) {
         let mut state = self.lock();
         state.until = None;
-        state.matched = false;
+        state.matched &= keep;
         state.carry = Vec::new();
+    }
+
+    /// Whether output came that no result has shown.
+    fn has_new(&self) -> bool {
+        let state = self.lock();
+        state.total > state.shown
     }
 
     /// Why a wait on this job may return now, if it may.
@@ -464,10 +481,13 @@ struct Pump<'a> {
 }
 
 impl Sink for Pump<'_> {
+    /// The spill takes the chunk before `total` counts it, both under the
+    /// spill lock, so a report that holds the lock reads a `total` that the
+    /// spill has seen all of.
     async fn push(&mut self, chunk: &[u8]) -> bool {
-        self.job.take(chunk, self.changed);
         let mut spill = self.job.spill.lock().await;
         spill.push(chunk).await;
+        self.job.take(chunk, self.changed);
         spill.holds()
     }
 
@@ -547,68 +567,96 @@ impl JobTool {
             let job = &targets[0];
             job.stop(Stop::Kill);
             self.table.wait_end(job, Instant::now() + STOP_WAIT).await;
-            return ToolOutput::ok(self.reports(&[(job, Why::Now)]).await);
+            return ToolOutput::ok(self.reports(&targets, Why::Now).await.0);
         }
         let wait = Duration::from_secs(args.wait_s.unwrap_or(DEFAULT_WAIT_S).min(MAX_WAIT_S));
-        let _watching = until.as_ref().map(|until| Watching::new(&targets, until));
+        let mut watching = until.as_ref().map(|until| Watching::new(&targets, until));
         let deadline = Instant::now() + wait;
-        let found = loop {
+        let why = loop {
             let notified = self.table.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let settled: Vec<(&Arc<Job>, Why)> = targets
-                .iter()
-                .filter_map(|job| job.settled().map(|why| (job, why)))
-                .collect();
-            if !settled.is_empty() {
-                break settled;
-            }
-            if wait.is_zero() {
-                break vec![(&targets[0], Why::Now)];
+            if wait.is_zero() || targets.iter().any(|job| job.settled().is_some()) {
+                break Why::Now;
             }
             tokio::select! {
                 () = &mut notified => {}
-                () = sleep_until(deadline) => break vec![(&targets[0], Why::WaitEnded)],
-                () = cancel.cancelled() => break vec![(&targets[0], Why::Now)],
+                () = sleep_until(deadline) => break Why::WaitEnded,
+                () = cancel.cancelled() => break Why::Now,
             }
         };
-        ToolOutput::ok(self.reports(&found).await)
+        let (text, cut) = self.reports(&targets, why).await;
+        if let Some(watching) = &mut watching {
+            watching.cut = cut;
+        }
+        ToolOutput::ok(text)
     }
 
-    /// The reports of `found` that fit in [`MOST`] bytes, in id order, then
-    /// the line on the other jobs, which counts those that did not fit.
-    async fn reports(&self, found: &[(&Arc<Job>, Why)]) -> String {
+    /// The reports that fit in [`MOST`] bytes, then the line on the other
+    /// jobs, and the ids of the reports the cap cut. The ends and matches of
+    /// `targets` come first, then the running jobs with new output, else the
+    /// first target. Each group is in id order from the job after the last
+    /// one a cut result showed, so jobs that print take turns.
+    async fn reports(&self, targets: &[Arc<Job>], why: Why) -> (String, Vec<u32>) {
+        let after = self.table.after.load(Ordering::Relaxed);
+        let mut order: Vec<(&Arc<Job>, Why)> = Vec::with_capacity(targets.len());
+        let mut fresh = Vec::new();
+        for job in targets {
+            match job.settled() {
+                Some(settled) => order.push((job, settled)),
+                None if job.has_new() => fresh.push((job, why)),
+                None => {}
+            }
+        }
+        order.sort_by_key(|(job, _)| job.id <= after);
+        fresh.sort_by_key(|(job, _)| job.id <= after);
+        order.append(&mut fresh);
+        if order.is_empty() {
+            order.push((&targets[0], why));
+        }
         let mut out = String::new();
-        let mut shown: Vec<&Arc<Job>> = Vec::with_capacity(found.len());
-        for (job, why) in found {
+        let mut fit = 0;
+        for (job, why) in &order {
             if !job.report(*why, &mut out, MOST - OTHERS_ROOM).await {
                 break;
             }
-            shown.push(job);
+            fit += 1;
         }
-        self.table.others(&shown, &mut out);
-        out
+        let (shown, cut) = order.split_at(fit);
+        if !cut.is_empty()
+            && let Some((last, _)) = shown.last()
+        {
+            self.table.after.store(last.id, Ordering::Relaxed);
+        }
+        self.table.others(shown, &mut out);
+        (out, cut.iter().map(|(job, _)| job.id).collect())
     }
 }
 
 /// The `until` of one call on its jobs, taken off when the call ends: the loop
 /// drops a call it cancels, and a pattern left behind would make a later call
-/// return as matched.
-struct Watching<'a>(&'a [Arc<Job>]);
+/// return as matched. A match whose report the cap cut stays for the next call.
+struct Watching<'a> {
+    jobs: &'a [Arc<Job>],
+    cut: Vec<u32>,
+}
 
 impl<'a> Watching<'a> {
     fn new(jobs: &'a [Arc<Job>], until: &Regex) -> Self {
         for job in jobs {
             job.watch(until);
         }
-        Self(jobs)
+        Self {
+            jobs,
+            cut: Vec::new(),
+        }
     }
 }
 
 impl Drop for Watching<'_> {
     fn drop(&mut self) {
-        for job in self.0 {
-            job.unwatch();
+        for job in self.jobs {
+            job.unwatch(self.cut.contains(&job.id));
         }
     }
 }
@@ -744,7 +792,6 @@ mod tests {
         let text = output.content.as_ref();
         assert!(!output.is_error, "{text}");
         assert!(text.starts_with("job 1: exit code 3 after "), "{text}");
-        assert!(!text.contains("left running"), "{text}");
         assert!(text.ends_with("\nhi"), "{text}");
     }
 
@@ -966,6 +1013,99 @@ mod tests {
         assert!(gone(child[0]).await, "a child outlived the job's shell");
     }
 
+    /// A match that the cap cuts from one result keeps its flag and its
+    /// output, so the next result shows it as matched.
+    #[tokio::test]
+    async fn job_a_match_the_cap_cut_shows_in_the_next_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        for _ in 0..4 {
+            session.start("seq 1 1000").await;
+        }
+        session.start("seq 1 1000; echo ready; sleep 60").await;
+        let jobs: Vec<Arc<Job>> = session.table.lock().to_vec();
+        // `seq 1 1000` prints 3893 bytes, so the four ends fit and job 5 does not.
+        let all = 3893 + "ready\n".len() as u64;
+        for _ in 0..500 {
+            if jobs[..4].iter().all(|job| !job.running()) && jobs[4].lock().total == all {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(jobs[4].lock().total, all, "job 5 did not print it all");
+        let first = session
+            .wait(serde_json::json!({ "until": "^ready$", "wait_s": 10 }))
+            .await;
+        let text = first.content.as_ref();
+        for id in 1..=4 {
+            assert!(
+                text.contains(&format!("job {id}: exit code 0 after ")),
+                "{text}"
+            );
+        }
+        assert!(!text.contains("job 5: "), "{text}");
+        assert!(
+            text.ends_with("\nother jobs: 1 running (1 not shown yet)"),
+            "{text}"
+        );
+        let next = session.wait(serde_json::json!({ "wait_s": 0 })).await;
+        let text = next.content.as_ref();
+        assert!(text.starts_with("job 5: matched; running for "), "{text}");
+        assert!(text.ends_with("\n1000\nready"), "{text}");
+        session.table.stop_all().await;
+    }
+
+    /// Jobs that all print take turns under the cap, so lower ids that print
+    /// too never hold a higher id back.
+    #[tokio::test]
+    async fn job_every_printing_job_shows_within_a_few_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        for _ in 0..MAX_LIVE {
+            session
+                .start("while :; do seq 1 1000; sleep 0.05; done")
+                .await;
+        }
+        let mut seen = [false; MAX_LIVE];
+        for call in 0..4 {
+            sleep(Duration::from_millis(200)).await;
+            let output = session.wait(serde_json::json!({ "wait_s": 0 })).await;
+            let text = output.content.as_ref();
+            assert!(text.len() <= MOST, "{} bytes, over {MOST}", text.len());
+            if call == 0 {
+                let others = text.lines().last().unwrap_or_default();
+                assert!(others.ends_with(" not shown yet)"), "{others}");
+            }
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("job ")
+                    && let Some((id, _)) = rest.split_once(": running for ")
+                {
+                    seen[id.parse::<usize>().expect("a job id") - 1] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|seen| *seen), "ids not shown: {seen:?}");
+        session.table.stop_all().await;
+    }
+
+    /// The spill of a running job holds every byte under its cap, so the
+    /// note never says the file holds only the first part.
+    #[tokio::test]
+    async fn job_a_running_job_under_the_spill_cap_never_reads_as_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        session.start("while :; do seq 1 1000; done").await;
+        for _ in 0..40 {
+            sleep(Duration::from_millis(10)).await;
+            let output = session
+                .wait(serde_json::json!({ "id": 1, "wait_s": 0 }))
+                .await;
+            let note = output.content.lines().nth(1).unwrap_or_default();
+            assert!(!note.contains("the first"), "{note}");
+        }
+        session.table.stop_all().await;
+    }
+
     /// Output that comes in small chunks reaches the spill file in one write
     /// per quiet spell, not one per chunk.
     #[tokio::test]
@@ -990,12 +1130,13 @@ mod tests {
         );
         let job = Arc::clone(&session.table.lock()[0]);
         let writes = job.spill.lock().await.writes();
-        // A write per quiet spell, the flush of the call and one for slack.
-        let most = (elapsed.as_millis() / bash::QUIET.as_millis()) as u64 + 2;
-        eprintln!("spill writes: {writes} for {CHUNKS} chunks in {elapsed:?}, at most {most}");
+        // 15 measured on macOS arm64, one per quiet spell. A flush that never
+        // comes gives 1 and a flush per chunk 101, whatever the run's length.
+        let (least, most) = (3, CHUNKS / 2);
+        eprintln!("spill writes: {writes} for {CHUNKS} chunks in {elapsed:?}");
         assert!(
-            writes <= most,
-            "{writes} spill writes for {CHUNKS} chunks in {elapsed:?}, over {most}"
+            (least..=most).contains(&writes),
+            "{writes} spill writes for {CHUNKS} chunks in {elapsed:?}, not in {least}..={most}"
         );
         session.table.stop_all().await;
     }

@@ -35,8 +35,8 @@ mod worker;
 const PROMPT_BUDGET: usize = 1040;
 
 /// The estimated-token cap of a run that offers `job`, which is off by
-/// default: the default set, the wider `bash` spec and the `job` spec. 1193
-/// measured, 158 over the default set.
+/// default: the default set, the wider `bash` spec and the `job` spec. 1188
+/// measured, 153 over the default set.
 #[cfg(test)]
 const JOB_PROMPT_BUDGET: usize = 1200;
 
