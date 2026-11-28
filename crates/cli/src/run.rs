@@ -2243,10 +2243,6 @@ pub(crate) async fn build_provider(
 > {
     #[cfg(feature = "testing")]
     if let crate::args::Wire::Fake(spec) = &args.provider {
-        // No key, but the tools still check against the guarded set.
-        tokio::task::spawn_blocking(reagent_config::guarded::warm)
-            .await
-            .map_err(|error| error.to_string())?;
         return build_fake(spec)
             .await
             .map(|provider| (Box::new(provider) as Box<dyn Provider>, None, None));

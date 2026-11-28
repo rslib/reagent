@@ -186,6 +186,11 @@ impl Compact {
     /// Each file is read up to [`READ_CAP`] bytes, and the note that it was cut
     /// comes from the file's length, so a large file costs a bounded read.
     async fn files_message(&self, changed: &[String]) -> Option<Message> {
+        // The guarded set is built in a blocking job, so the checks below
+        // only take its lock.
+        if !changed.is_empty() {
+            let _ = tokio::task::spawn_blocking(reagent_config::guarded::warm).await;
+        }
         let mut text = String::new();
         for path in changed.iter().take(MAX_FILES) {
             let Ok(file) = tokio::fs::File::open(self.working_dir.join(path)).await else {
