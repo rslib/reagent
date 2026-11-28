@@ -10,13 +10,48 @@ A table names a provider, its preset and what it overrides:
 ```toml
 [providers.mine]
 preset = "mistral"
-api_key = "..."
 ```
 
 A preset whose key comes from the environment is read from that variable, so a
 run with `MISTRAL_API_KEY` set needs no table at all.
 `reagent models` lists what a provider serves, and `reagent login <provider>`
 saves the login of a provider that has one.
+
+## Keys in auth.toml
+
+Keep API keys in `auth.toml`, next to `config.toml` in `~/.config/reagent`.
+Tools that edit your settings read `config.toml`, so a key there is in plain view.
+`auth.toml` has one table per provider, with the key or a command that prints it:
+
+```toml
+[mine]
+key = "..."
+
+[openai-work]
+cmd = ["doot", "decrypt-entries", "-q", "openai-work"]
+```
+
+- A table name is the provider's `login` when its config table sets one, else the provider name.
+  Two providers with `login = "x"` share the key of `[x]`.
+- Several accounts of one service are several providers, such as `openai-work` and `openai-home`, each with its own table here.
+- `cmd` is a program and its arguments, run with no shell.
+  Its output, without the whitespace at either end, is the key.
+  It runs at most once per process and may take 10 seconds.
+  When it fails, the error names the table and the exit status but never what the command printed, so run it by hand to see why.
+- The file must be readable by you only (`chmod 600`).
+  Only this one file is read, never one in a repo or a profile.
+
+A run takes the first key it finds, in this order:
+
+1. the variable that `--api-key-env` or `api_key_env` names;
+2. `auth.toml`;
+3. `api_key` in `config.toml` or a profile file;
+4. a saved `reagent login`;
+5. the preset's own variable, such as `MISTRAL_API_KEY`.
+
+An `api_key` in `config.toml` still works, and each run warns that it belongs in `auth.toml`.
+The line a run prints at its start names the source, such as `auth.toml [mine]` or `auth.toml cmd [openai-work]`, never the key.
+The files that hold keys and logins are closed to reagent's own tools, as [the sandbox page](sandbox.md#secret-files) says.
 
 ## The mistral preset
 
@@ -25,7 +60,7 @@ Its key comes from `MISTRAL_API_KEY`:
 
 ```toml
 [providers.mistral]
-# key from MISTRAL_API_KEY, or: api_key = "..."
+# key from MISTRAL_API_KEY, or: [mistral] in auth.toml
 ```
 
 ```bash
@@ -50,7 +85,7 @@ No environment variable holds that key: `reagent login mistral-vibe` saves it.
 
 ```toml
 [providers.mistral-vibe]
-# key from `reagent login mistral-vibe`, or: api_key = "..."
+# key from `reagent login mistral-vibe`, or: [mistral-vibe] in auth.toml
 ```
 
 ```bash
@@ -81,7 +116,7 @@ models.dev names that key `META_MODEL_API_KEY`, so the two names differ.
 
 ```toml
 [providers.muse]
-# key from META_API_KEY, or: api_key = "..."
+# key from META_API_KEY, or: [muse] in auth.toml
 ```
 
 ```bash

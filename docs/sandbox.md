@@ -133,3 +133,21 @@ A child process or a script is stopped only by the sandbox.
 The sandbox fences that code by what the process may touch: its folders, its network, its process group.
 
 So write a rule for the command you mean to see, and let the sandbox hold the rest.
+
+## Secret files
+
+Three files hold keys and logins: `auth.toml` in the config folder, and `auth.json` and `mcp-auth.json` in the state folder (`~/.local/state/reagent`).
+Reagent's own `read`, `edit`, `write` and `grep` tools refuse them.
+A tool knows each file by its device and inode, so a link to it or another spelling of its path is refused too.
+`grep` leaves them out of a search of a folder.
+
+A command in `bash` is a child process, so only the sandbox can stop it.
+On macOS the sandbox denies a command any read or write of the three files, also through a link.
+On Linux it does not: Landlock can only add what a process may reach, and reads stay open under `/`.
+
+Some gaps stay open:
+
+- With the sandbox off, or on Linux, a command such as `cat` can read the files.
+- A plugin's `fs` module can read them when its manifest grants the folder that holds them.
+- A file that another program replaces while reagent runs, such as `auth.toml` written again by a dotfile tool, is refused again only after a restart.
+- A key in an environment variable is in the environment of every command.
