@@ -13,7 +13,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 struct Known {
     /// The device and inode of each file.
     ids: Vec<(u64, u64)>,
-    /// The resolved path of each file.
+    /// The path of each file as reagent names it, resolved only where a
+    /// caller needs it, so the first check costs one stat per file.
     paths: Vec<PathBuf>,
 }
 
@@ -48,11 +49,26 @@ fn add(known: &mut Known, file: &Path) {
     {
         known.ids.push(id);
     }
-    if let Ok(path) = std::fs::canonicalize(file)
-        && !known.paths.contains(&path)
-    {
-        known.paths.push(path);
+    if !known.paths.iter().any(|path| path == file) {
+        known.paths.push(file.to_path_buf());
     }
+}
+
+/// The resolved path of each guarded file that is still there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs inside the blocking job of a tool or before the runtime starts"
+)]
+fn resolved() -> Vec<PathBuf> {
+    let paths = known()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .paths
+        .clone();
+    paths
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect()
 }
 
 #[cfg(unix)]
@@ -91,10 +107,7 @@ pub fn holds_secrets(metadata: &std::fs::Metadata) -> bool {
 /// resolved path too, as paths relative to it. A walk that does not follow
 /// links meets a guarded file only at one of these.
 pub fn under(root: &Path) -> Vec<PathBuf> {
-    known()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .paths
+    resolved()
         .iter()
         .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf))
         .collect()
@@ -113,13 +126,23 @@ pub fn any_named<'a>(mut rels: impl Iterator<Item = &'a str>) -> bool {
     })
 }
 
+/// Drops each of `items` whose inode, as `ino` gives it, is the inode of a
+/// guarded file. A directory entry gives its inode with no stat. A match on
+/// another device only leaves a file out of a search.
+pub fn retain_unguarded<T>(items: &mut Vec<T>, ino: impl Fn(&T) -> u64) {
+    let known = known().lock().unwrap_or_else(PoisonError::into_inner);
+    if known.ids.is_empty() {
+        return;
+    }
+    items.retain(|item| {
+        let ino = ino(item);
+        !known.ids.iter().any(|&(_, guarded)| guarded == ino)
+    });
+}
+
 /// The resolved path of each guarded file, for a sandbox that hides them.
 pub fn files() -> Vec<PathBuf> {
-    known()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .paths
-        .clone()
+    resolved()
 }
 
 /// The error a tool gives for a file that holds secrets.

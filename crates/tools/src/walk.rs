@@ -66,6 +66,8 @@ pub(crate) struct File {
     /// The same path with the bytes the file system gave, kept only for a name
     /// that is not UTF-8: `rel` loses those bytes, so it cannot name the file.
     pub raw: Option<OsString>,
+    /// The inode the directory entry gave, with no stat; 0 where there is none.
+    pub ino: u64,
 }
 
 impl File {
@@ -246,6 +248,10 @@ fn read_dir(dir: Dir) -> DirOutput {
             continue;
         }
         let name = entry.file_name();
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::DirEntryExt::ino(&entry);
+        #[cfg(not(unix))]
+        let ino = 0;
         rel.clear();
         if !dir.rel.is_empty() {
             rel.extend_from_slice(&dir.rel);
@@ -271,11 +277,13 @@ fn read_dir(dir: Dir) -> DirOutput {
                 Cow::Borrowed(text) => File {
                     rel: text.to_owned(),
                     raw: None,
+                    ino,
                 },
                 // A name that is not UTF-8: keep the bytes to open it.
                 Cow::Owned(text) => File {
                     rel: text,
                     raw: raw_name(&rel),
+                    ino,
                 },
             });
         }

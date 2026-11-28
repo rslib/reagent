@@ -119,12 +119,13 @@ impl Grep {
         let truncated = listing.truncated;
         let mut files = listing.files;
         // The walk does not follow links, so a file that holds secrets shows
-        // up only under its own name. The root resolves only when one does.
+        // up under its own name or, as a hard link, under its inode. The
+        // inode of a directory entry needs no stat, and the root resolves only
+        // when a name matches.
+        reagent_config::guarded::retain_unguarded(&mut files, |file| file.ino);
         if reagent_config::guarded::any_named(files.iter().map(|file| file.rel.as_str())) {
-            let guarded = match tokio::fs::canonicalize(&root).await {
-                Ok(resolved) => reagent_config::guarded::under(&resolved),
-                Err(_) => Vec::new(),
-            };
+            let walked = root.clone();
+            let guarded = blocking::run(move || guarded_under(&walked)).await;
             files.retain(|file| !guarded.iter().any(|path| path == Path::new(&file.rel)));
         }
         if let Some(glob) = args.glob.as_deref() {
@@ -156,12 +157,29 @@ fn one_file(
         }
         Ok(meta) if meta.is_file() => {
             let rel = given.as_deref().unwrap_or_default().to_string();
-            let hits = search_batch(&[File { rel, raw: None }], &dir, &matcher, None);
+            let hits = search_batch(
+                &[File {
+                    rel,
+                    raw: None,
+                    ino: 0,
+                }],
+                &dir,
+                &matcher,
+                None,
+            );
             Ok((root, Some(hits)))
         }
         Ok(_) => Ok((root, None)),
         Err(error) => Err(format!("cannot search {}: {error}", root.display())),
     }
+}
+
+/// The guarded files under the walk root `root`, relative to it.
+#[expect(clippy::disallowed_methods, reason = "runs inside spawn_blocking")]
+fn guarded_under(root: &Path) -> Vec<PathBuf> {
+    std::fs::canonicalize(root)
+        .map(|resolved| reagent_config::guarded::under(&resolved))
+        .unwrap_or_default()
 }
 
 /// `given` without its trailing slashes, sharing the text when it has none.

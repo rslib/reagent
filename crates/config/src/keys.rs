@@ -58,6 +58,8 @@ pub fn load(path: &Path) -> Result<Keys, String> {
     let Some(Text { text, shared }) = read_text(path)? else {
         return Ok(Keys::default());
     };
+    // A file made after the start is a secret file from its first read on.
+    crate::guarded::guard(path);
     if shared {
         return Err(format!(
             "{0}: holds API keys, so only you may read it; run chmod 600 {0}",
@@ -130,6 +132,21 @@ mod tests {
             Some(&KeySource::Cmd(vec!["doot".into(), "x".into()]))
         );
         assert_eq!(keys.get("openai-home"), None);
+    }
+
+    /// A file made while reagent runs is guarded from its first read on.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test reads its file before any runtime"
+    )]
+    #[test]
+    fn keys_file_is_guarded_once_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write(tmp.path(), "[a]\nkey = \"sk-secret\"\n", 0o600);
+        load(&path).unwrap();
+        assert!(crate::guarded::holds_secrets(
+            &std::fs::metadata(&path).unwrap()
+        ));
     }
 
     #[test]

@@ -624,6 +624,9 @@ mod tests {
         tokio::fs::symlink(&secret, root.join("link"))
             .await
             .unwrap();
+        tokio::fs::hard_link(&secret, root.join("copy.toml"))
+            .await
+            .unwrap();
         reagent_config::guarded::guard(&secret);
         let cancel = CancellationToken::new();
         for path in ["auth.toml", "link"] {
@@ -662,6 +665,7 @@ mod tests {
             .await;
         assert!(walked.content.contains("plain.txt"), "{}", walked.content);
         assert!(!walked.content.contains("auth.toml"), "{}", walked.content);
+        assert!(!walked.content.contains("copy.toml"), "{}", walked.content);
         let kept = tokio::fs::read_to_string(&secret).await.unwrap();
         assert!(kept.contains("sk-secret"), "the secret file is unchanged");
     }
