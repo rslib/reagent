@@ -360,10 +360,9 @@ fn resolve_sandbox(
 /// Whether a header name reads as one that carries a secret.
 /// `authorization` and `x-api-key` are refused before this.
 fn looks_secret(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["key", "token", "secret"]
-        .iter()
-        .any(|word| name.contains(word))
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "key" | "apikey" | "token" | "secret"))
 }
 
 /// Where the task text comes from.
@@ -3145,7 +3144,13 @@ mod tests {
         for name in ["X-Goog-Api-Key", "x-auth-token", "Client-Secret"] {
             assert!(looks_secret(name), "{name}");
         }
-        for name in ["anthropic-beta", "HTTP-Referer", "x-title"] {
+        for name in [
+            "anthropic-beta",
+            "HTTP-Referer",
+            "x-title",
+            "x-monkey",
+            "tokenizer",
+        ] {
             assert!(!looks_secret(name), "{name}");
         }
     }
