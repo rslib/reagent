@@ -8,6 +8,7 @@ mod attach;
 mod gateway;
 mod gc;
 mod json;
+mod keys;
 mod login;
 mod mcp;
 mod models;

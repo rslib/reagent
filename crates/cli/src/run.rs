@@ -1988,6 +1988,10 @@ pub(crate) enum Source {
     EnvVar(String),
     /// The provider table held the key itself.
     ConfigKey,
+    /// `auth.toml` held the key of that id.
+    KeyFile(String),
+    /// The command in `auth.toml` for that id printed the key.
+    KeyCmd(String),
     /// A saved login of that name held the key.
     Login(String),
     /// The wire's default variable held a key.
@@ -1996,11 +2000,14 @@ pub(crate) enum Source {
 
 impl Source {
     /// The source as the start line writes it: `env <VAR>`, `config key`,
-    /// `login <name>` or `env <VAR> (default)`.
+    /// `auth.toml [<id>]`, `auth.toml cmd [<id>]`, `login <name>` or
+    /// `env <VAR> (default)`.
     pub(crate) fn text(&self) -> String {
         match self {
             Source::EnvVar(name) => format!("env {name}"),
             Source::ConfigKey => "config key".to_string(),
+            Source::KeyFile(id) => format!("auth.toml [{id}]"),
+            Source::KeyCmd(id) => format!("auth.toml cmd [{id}]"),
             Source::Login(name) => format!("login {name}"),
             Source::DefaultEnv(name) => format!("env {name} (default)"),
         }
@@ -2111,7 +2118,7 @@ pub(crate) fn sleeper() -> Sleeper {
 /// file costs a run only when the key would have come from it.
 pub(crate) fn api_key(
     api_key_env: Option<&str>,
-    file: Option<&Secret>,
+    file: Option<&crate::keys::FileKey>,
     login: Option<&str>,
     wire: &crate::args::Wire,
 ) -> Result<(String, Source), String> {
@@ -2128,7 +2135,20 @@ pub(crate) fn api_key(
             None => Ok(None),
         },
     };
-    key_from(chosen, var, file, saved, login, wired)
+    let (key, source) = key_from(
+        chosen,
+        var,
+        file.map(|file| &file.secret),
+        saved,
+        login,
+        wired,
+    )?;
+    // `resolve_key` names any file key the config key.
+    let source = match (source, file) {
+        (Source::ConfigKey, Some(file)) => file.source.clone(),
+        (source, _) => source,
+    };
+    Ok((key, source))
 }
 
 /// The reason a provider with no key variable of its own gives instead of a
@@ -2238,9 +2258,15 @@ pub(crate) async fn build_provider(
         .api_key_env
         .as_deref()
         .and_then(|name| std::env::var(name).ok());
+    let file = crate::keys::file_key(
+        named.as_deref(),
+        args.login.as_deref(),
+        args.api_key.as_ref(),
+    )
+    .await?;
     let session = saved_session(
         named.as_deref(),
-        args.api_key.as_ref(),
+        file.as_ref().map(|file| &file.secret),
         reagent_config::auth::dir().ok().as_deref(),
         args.login.as_deref(),
         reagent_ai::oauth::chatgpt::TOKEN,
@@ -2254,7 +2280,7 @@ pub(crate) async fn build_provider(
         None => {
             let (api_key, source) = api_key(
                 args.api_key_env.as_deref(),
-                args.api_key.as_ref(),
+                file.as_ref(),
                 args.login.as_deref(),
                 &args.provider,
             )
@@ -3730,6 +3756,38 @@ mod tests {
             Source::DefaultEnv("FI_KEY".into()).text(),
             "env FI_KEY (default)"
         );
+    }
+
+    /// A key from `auth.toml` keeps its own source through `api_key`, beats a
+    /// saved login of the same id and stops a saved session from signing in.
+    #[test]
+    fn an_auth_toml_key_names_its_source_and_beats_a_saved_login() {
+        let unset = "REAGENT_TEST_NO_SUCH_KEY_VAR";
+        for source in [
+            Source::KeyFile("work".into()),
+            Source::KeyCmd("work".into()),
+        ] {
+            let file = crate::keys::FileKey {
+                secret: Secret::from("sk-secret-stored"),
+                source: source.clone(),
+            };
+            let (key, got) = api_key(
+                Some(unset),
+                Some(&file),
+                Some("work"),
+                &crate::args::Wire::OpenAiChat,
+            )
+            .unwrap();
+            assert_eq!(key, "sk-secret-stored");
+            assert_eq!(got, source);
+            assert!(!got.text().contains("sk-secret"));
+        }
+        assert_eq!(Source::KeyFile("work".into()).text(), "auth.toml [work]");
+        assert_eq!(Source::KeyCmd("work".into()).text(), "auth.toml cmd [work]");
+        assert!(key_beats_session(
+            None,
+            Some(&Secret::from("sk-secret-stored"))
+        ));
     }
 
     #[test]

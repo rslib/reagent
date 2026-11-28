@@ -126,9 +126,15 @@ async fn credential(target: &Target) -> Result<(reagent_ai::Credential, Source),
         .and_then(|name| std::env::var(name).ok());
     // A saved ChatGPT login signs in with a token that refreshes; its own
     // header is the bearer the list request needs.
+    let file = crate::keys::file_key(
+        named.as_deref(),
+        Some(&target.login),
+        target.api_key.as_ref(),
+    )
+    .await?;
     let session = crate::run::saved_session(
         named.as_deref(),
-        target.api_key.as_ref(),
+        file.as_ref().map(|file| &file.secret),
         reagent_config::auth::dir().ok().as_deref(),
         Some(&target.login),
         reagent_ai::oauth::chatgpt::TOKEN,
@@ -142,7 +148,7 @@ async fn credential(target: &Target) -> Result<(reagent_ai::Credential, Source),
     }
     let (key, source) = api_key(
         target.api_key_env.as_deref(),
-        target.api_key.as_ref(),
+        file.as_ref(),
         Some(&target.login),
         &target.wire,
     )

@@ -186,10 +186,17 @@ pub(crate) fn models_of(cwd: &Path, profile: Option<&str>, state: &Path) -> Mode
     let logins = reagent_config::auth::dir()
         .and_then(|dir| reagent_config::auth::read(&dir))
         .unwrap_or_default();
+    let keys = reagent_config::global_dir()
+        .and_then(|dir| reagent_config::keys::load(&reagent_config::keys::path(&dir)).ok())
+        .unwrap_or_default();
     let cache = crate::models::cache_dir();
     let folder = paths::sessions_root(state).join(paths::cwd_key(cwd));
     let set = |var: &str| std::env::var_os(var).is_some_and(|value| !value.is_empty());
-    models_in(&settings, &logins, &set, cache.as_deref(), Some(&folder))
+    let saved = Saved {
+        logins: &logins,
+        keys: &keys,
+    };
+    models_in(&settings, &saved, &set, cache.as_deref(), Some(&folder))
 }
 
 /// What the sheet lists: each provider `settings` names that can sign in, then
@@ -200,7 +207,7 @@ pub(crate) fn models_of(cwd: &Path, profile: Option<&str>, state: &Path) -> Mode
 /// No network is read: a provider's models are the ones the models cache holds.
 fn models_in(
     settings: &Settings,
-    logins: &Logins,
+    saved: &Saved<'_>,
     set: &dyn Fn(&str) -> bool,
     cache: Option<&Path>,
     folder: Option<&Path>,
@@ -216,7 +223,7 @@ fn models_in(
         .map(|(name, table)| (name.as_str(), table));
     let mut providers = Vec::with_capacity(settings.providers.len());
     for (name, table) in tables.chain(presets) {
-        let Some(note) = note_of(name, table, logins, set) else {
+        let Some(note) = note_of(name, table, saved, set) else {
             continue;
         };
         providers.push(Provider {
@@ -231,11 +238,17 @@ fn models_in(
     }
 }
 
+/// The saved credentials the sheet reads: the logins and `auth.toml`.
+struct Saved<'a> {
+    logins: &'a Logins,
+    keys: &'a reagent_config::keys::Keys,
+}
+
 /// How `name` signs in, or `None` when it has neither a key nor a saved login.
 fn note_of(
     name: &str,
     table: &Table,
-    logins: &Logins,
+    saved: &Saved<'_>,
     set: &dyn Fn(&str) -> bool,
 ) -> Option<Arc<str>> {
     if let Some(var) = env_var(name, table)
@@ -243,11 +256,18 @@ fn note_of(
     {
         return Some(Arc::from(format!("key from ${var}")));
     }
+    let login = table.login.as_deref().unwrap_or(name);
+    if saved.keys.get(login).is_some() {
+        return Some(Arc::from("key from auth.toml"));
+    }
     if table.api_key.is_some() {
         return Some(Arc::from("key from config"));
     }
-    let login = table.login.as_deref().unwrap_or(name);
-    logins.get(login).is_some().then(|| Arc::from("logged in"))
+    saved
+        .logins
+        .get(login)
+        .is_some()
+        .then(|| Arc::from("logged in"))
 }
 
 /// The variable that holds the key of `name`: the one its table names, else the
@@ -316,6 +336,7 @@ mod tests {
 
     use reagent_config::Secret;
     use reagent_config::auth::Login;
+    use reagent_config::keys::Keys;
 
     /// A variable the tests leave unset, and one they know is set.
     const UNSET: &str = "REAGENT_TUI_HOST_TEST_KEY_UNSET";
@@ -380,6 +401,48 @@ mod tests {
         .expect("writes the cache");
     }
 
+    /// A provider whose only key is in `auth.toml` is listed, and that key
+    /// names its source over a config key.
+    #[test]
+    fn models_tui_host_lists_a_provider_with_an_auth_toml_key() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = reagent_config::keys::path(dir.path());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test writes its file before any runtime"
+        )]
+        std::fs::write(
+            &path,
+            "[stored]\nkey = \"sk-stored\"\n[paid]\nkey = \"sk-x\"\n",
+        )
+        .expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        }
+        let keys = reagent_config::keys::load(&path).expect("loads");
+        let mut settings = settings();
+        settings
+            .providers
+            .insert("stored".to_string(), Table::default());
+        let logins = Logins::default();
+        let saved = Saved {
+            logins: &logins,
+            keys: &keys,
+        };
+        let models = models_in(&settings, &saved, &env, None, None);
+        let note = |name: &str| {
+            models
+                .providers
+                .iter()
+                .find(|one| &*one.name == name)
+                .map(|one| one.note.to_string())
+        };
+        assert_eq!(note("stored").as_deref(), Some("key from auth.toml"));
+        assert_eq!(note("paid").as_deref(), Some("key from auth.toml"));
+    }
+
     fn logins() -> Logins {
         let mut logins = Logins::default();
         logins.set(
@@ -414,7 +477,12 @@ mod tests {
         }
         let has = |var: &str| var == "OPENROUTER_API_KEY";
 
-        let models = models_in(&settings, &logins, &has, None, None);
+        let keys = Keys::default();
+        let saved = Saved {
+            logins: &logins,
+            keys: &keys,
+        };
+        let models = models_in(&settings, &saved, &has, None, None);
 
         let names: Vec<&str> = models.providers.iter().map(|one| &*one.name).collect();
         assert_eq!(
@@ -431,7 +499,12 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("temp dir");
         cache(cache_dir.path());
 
-        let models = models_in(&settings(), &logins(), &env, Some(cache_dir.path()), None);
+        let (logins, keys) = (logins(), Keys::default());
+        let saved = Saved {
+            logins: &logins,
+            keys: &keys,
+        };
+        let models = models_in(&settings(), &saved, &env, Some(cache_dir.path()), None);
 
         let names: Vec<&str> = models.providers.iter().map(|one| &*one.name).collect();
         assert_eq!(
@@ -489,7 +562,12 @@ mod tests {
         )
         .expect("writes the cache");
 
-        let models = models_in(&settings(), &logins(), &env, Some(cache_dir.path()), None);
+        let (logins, keys) = (logins(), Keys::default());
+        let saved = Saved {
+            logins: &logins,
+            keys: &keys,
+        };
+        let models = models_in(&settings(), &saved, &env, Some(cache_dir.path()), None);
         let plan = models.providers[1].models[0]
             .reasoning
             .as_ref()
