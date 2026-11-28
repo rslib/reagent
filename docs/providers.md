@@ -53,6 +53,37 @@ An `api_key` in `config.toml` still works, and each run warns that it belongs in
 The line a run prints at its start names the source, such as `auth.toml [mine]` or `auth.toml cmd [openai-work]`, never the key.
 The files that hold keys and logins are closed to reagent's own tools, as [the sandbox page](sandbox.md#secret-files) says.
 
+## Request headers
+
+A provider table can add headers to each request.
+The key of each entry is the header name, and its value is the header value:
+
+```toml
+[providers.work.headers]
+x-team = "search"
+```
+
+`--header name:value` adds one more for a run, and you can give it more than once.
+A header that holds a secret goes in the `headers` table of `auth.toml`, as text or as a command that prints it:
+
+```toml
+[work]
+key = "..."
+
+[work.headers]
+x-goog-api-key = "..."
+cf-access-client-secret = { cmd = ["doot", "decrypt-entries", "-q", "work-access"] }
+```
+
+- A table of `auth.toml` may hold only `headers`, and the key then comes from the other sources above.
+  The run still needs a key.
+- A header command runs as a key command does: no shell, at most once per process, 10 seconds, and no error shows what it printed.
+- When two sources set one name, the first of these wins: `--header`, `auth.toml`, `config.toml`.
+- A run with a provider name reads `auth.toml` for its headers even when a variable holds the key, so an error in the file stops the run.
+  The key command of that table does not run.
+- `authorization`, `x-api-key`, `content-type` and `anthropic-version` are refused, as reagent sets them itself.
+- A config header whose name holds the word `key`, `apikey`, `token` or `secret` warns that it belongs in `auth.toml`.
+
 ## The mistral preset
 
 `mistral` talks to `https://api.mistral.ai/v1` on the `openai-chat` wire.
