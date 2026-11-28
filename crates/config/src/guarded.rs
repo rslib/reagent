@@ -38,7 +38,7 @@ fn known() -> &'static Mutex<Known> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "runs inside the blocking job of a tool or before the runtime starts"
+    reason = "runs inside a blocking job: a tool's, or the one that calls `warm`"
 )]
 fn add(known: &mut Known, file: &Path) {
     let Ok(metadata) = std::fs::metadata(file) else {
@@ -80,6 +80,12 @@ fn id_of(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
 #[cfg(not(unix))]
 fn id_of(_: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
+}
+
+/// Finds the guarded files now, so a later check takes only the lock. Call it
+/// in a blocking job before the first check from async code.
+pub fn warm() {
+    known();
 }
 
 /// Adds `file` to the guarded files, as it is now on disk. Call it after each

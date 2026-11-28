@@ -128,7 +128,13 @@ pub(crate) async fn walk_folder(
 ) -> Result<Option<Listing>, Cancelled> {
     let first = {
         let (root, skip) = (root.to_path_buf(), skip.clone());
-        blocking::run(move || root_dir(root, skip)).await
+        blocking::run(move || {
+            // The caller checks each file against the guarded set from async
+            // code, which must find the set already built.
+            reagent_config::guarded::warm();
+            root_dir(root, skip)
+        })
+        .await
     };
     let Some(first) = first else {
         return Ok(None);

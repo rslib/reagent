@@ -39,6 +39,9 @@ pub(crate) async fn file_key(
     id: Option<&str>,
     config: Option<&Secret>,
 ) -> Result<Option<FileKey>, String> {
+    tokio::task::spawn_blocking(reagent_config::guarded::warm)
+        .await
+        .map_err(|error| error.to_string())?;
     if config.is_some() {
         warn_config_key(id.unwrap_or_default());
     }
