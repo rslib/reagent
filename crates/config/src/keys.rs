@@ -9,6 +9,9 @@
 //!
 //! [anthropic]
 //! cmd = ["doot", "decrypt-entries", "-q", "anthropic"]
+//!
+//! [gemini.headers]
+//! x-goog-api-key = { cmd = ["doot", "decrypt-entries", "-q", "gemini"] }
 //! ```
 
 use std::collections::BTreeMap;
@@ -30,13 +33,28 @@ pub enum KeySource {
 /// The credentials of `auth.toml`, by id.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Keys {
-    by_id: BTreeMap<String, KeySource>,
+    by_id: BTreeMap<String, Credential>,
+}
+
+/// One table of `auth.toml`.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Credential {
+    key: Option<KeySource>,
+    /// Request headers by name, in name order.
+    headers: Vec<(String, KeySource)>,
 }
 
 impl Keys {
-    /// The credential saved under `id`.
+    /// The key saved under `id`.
     pub fn get(&self, id: &str) -> Option<&KeySource> {
-        self.by_id.get(id)
+        self.by_id.get(id)?.key.as_ref()
+    }
+
+    /// The request headers saved under `id`, by name.
+    pub fn headers(&self, id: &str) -> &[(String, KeySource)] {
+        self.by_id
+            .get(id)
+            .map_or(&[], |credential| credential.headers.as_slice())
     }
 }
 
@@ -45,6 +63,25 @@ impl Keys {
 struct Entry {
     key: Option<Secret>,
     cmd: Option<Vec<String>>,
+    headers: Option<BTreeMap<String, Header>>,
+}
+
+/// A header value: the text, or a command that prints it.
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a text or { cmd = [...] }")]
+enum Header {
+    Text(Secret),
+    Cmd {
+        #[serde(rename = "cmd")]
+        argv: Vec<String>,
+    },
+}
+
+/// `argv` when its first item names a program.
+fn program(argv: Vec<String>) -> Option<Vec<String>> {
+    argv.first()
+        .is_some_and(|program| !program.is_empty())
+        .then_some(argv)
 }
 
 /// The `auth.toml` of the config folder `dir`.
@@ -69,26 +106,37 @@ pub fn load(path: &Path) -> Result<Keys, String> {
     let entries: BTreeMap<String, Entry> =
         toml::from_str(&text).map_err(|error| parse_error(path, &text, &error))?;
     let mut by_id = BTreeMap::new();
+    let no_program = |id: &str, what: &str| {
+        format!(
+            "{}: [{id}]: {what} needs a program as its first item",
+            path.display()
+        )
+    };
     for (id, entry) in entries {
-        let source = match (entry.key, entry.cmd) {
-            (Some(key), None) => KeySource::Key(key),
-            (None, Some(cmd)) if cmd.first().is_some_and(|program| !program.is_empty()) => {
-                KeySource::Cmd(cmd)
-            }
-            (None, Some(_)) => {
-                return Err(format!(
-                    "{}: [{id}]: cmd needs a program as its first item",
-                    path.display()
-                ));
-            }
+        let key = match (entry.key, entry.cmd) {
+            (Some(key), None) => Some(KeySource::Key(key)),
+            (None, Some(cmd)) => Some(KeySource::Cmd(
+                program(cmd).ok_or_else(|| no_program(&id, "cmd"))?,
+            )),
+            (None, None) if entry.headers.is_some() => None,
             _ => {
                 return Err(format!(
-                    "{}: [{id}]: needs one of key or cmd",
+                    "{}: [{id}]: needs one of key or cmd, or headers",
                     path.display()
                 ));
             }
         };
-        by_id.insert(id, source);
+        let mut headers = Vec::new();
+        for (name, header) in entry.headers.unwrap_or_default() {
+            let source = match header {
+                Header::Text(text) => KeySource::Key(text),
+                Header::Cmd { argv } => KeySource::Cmd(
+                    program(argv).ok_or_else(|| no_program(&id, &format!("header {name}")))?,
+                ),
+            };
+            headers.push((name, source));
+        }
+        by_id.insert(id, Credential { key, headers });
     }
     Ok(Keys { by_id })
 }
@@ -192,6 +240,57 @@ mod tests {
         ] {
             let path = write(tmp.path(), text, 0o600);
             let error = load(&path).unwrap_err();
+            assert!(!error.contains("sk-secret"), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn keys_reads_headers_as_text_or_a_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write(
+            tmp.path(),
+            concat!(
+                "[gemini.headers]\n",
+                "x-goog-api-key = \"sk-header\"\n",
+                "x-team = { cmd = [\"doot\", \"team\"] }\n",
+                "[work]\nkey = \"sk-work\"\n",
+            ),
+            0o600,
+        );
+        let keys = load(&path).unwrap();
+        assert_eq!(keys.get("gemini"), None);
+        assert_eq!(
+            keys.headers("gemini"),
+            [
+                (
+                    "x-goog-api-key".to_string(),
+                    KeySource::Key(Secret::from("sk-header"))
+                ),
+                (
+                    "x-team".to_string(),
+                    KeySource::Cmd(vec!["doot".into(), "team".into()])
+                ),
+            ]
+        );
+        assert!(keys.headers("work").is_empty());
+        assert!(keys.headers("none").is_empty());
+    }
+
+    #[test]
+    fn keys_header_errors_name_the_header_and_never_a_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        for text in [
+            "[a.headers]\nx-k = { cmd = [] }\n",
+            "[a.headers]\nx-k = { cmd = [\"\"] }\n",
+            "[a.headers]\nx-k = [\"sk-secret\"]\n",
+            "[a.headers]\nx-k = { key = \"sk-secret\" }\n",
+        ] {
+            let path = write(tmp.path(), text, 0o600);
+            let error = load(&path).unwrap_err();
+            assert!(
+                error.contains("[a]") || error.contains("auth.toml:2:"),
+                "{text}: {error}"
+            );
             assert!(!error.contains("sk-secret"), "{text}: {error}");
         }
     }
