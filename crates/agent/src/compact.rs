@@ -194,6 +194,10 @@ impl Compact {
             let Ok(meta) = file.metadata().await else {
                 continue;
             };
+            // A changed file swapped for a link to a secret file stays out.
+            if reagent_config::guarded::holds_secrets(&meta) {
+                continue;
+            }
             let len = meta.len();
             let mut bytes = Vec::with_capacity(len.min(READ_CAP as u64) as usize);
             if file
@@ -527,6 +531,43 @@ mod tests {
         );
         assert!(files.contains("text 7"));
         assert!(matches!(history[3], Message::Assistant(_)));
+    }
+
+    /// A changed file swapped for a link to a secret file is not read back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changed_files_leave_out_a_link_to_a_secret_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("auth.toml");
+        std::fs::write(&secret, "key = \"sk-secret\"").unwrap();
+        reagent_config::guarded::guard(&secret);
+        let archive = Archive::default();
+        let mut history = vec![Message::user("fix the bug")];
+        for path in ["plain.rs", "swapped.rs"] {
+            std::fs::write(tmp.path().join(path), "text").unwrap();
+            let args = format!(r#"{{"path":"{path}","old_string":"a","new_string":"b"}}"#);
+            turn(&mut history, &archive, 1, "edit", &args, "ok");
+        }
+        std::fs::remove_file(tmp.path().join("swapped.rs")).unwrap();
+        std::os::unix::fs::symlink(&secret, tmp.path().join("swapped.rs")).unwrap();
+        for n in 2..=70 {
+            turn(
+                &mut history,
+                &archive,
+                n,
+                "bash",
+                r#"{"command":"ls"}"#,
+                &"x".repeat(4_000),
+            );
+        }
+        set_prompt(&mut history, BUDGET);
+        Compact::new(tmp.path())
+            .apply(&mut history, &archive)
+            .await
+            .unwrap();
+        let files = first_text(&history[2]).unwrap();
+        assert!(files.contains("== plain.rs =="), "{files}");
+        assert!(!files.contains("sk-secret"), "{files}");
     }
 
     #[tokio::test]
