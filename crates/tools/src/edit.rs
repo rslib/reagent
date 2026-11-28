@@ -240,14 +240,18 @@ fn edit_file(path: PathBuf, plan: Plan) -> Result<Edited, String> {
     use std::io::Read as _;
 
     let failed = |error: std::io::Error| format!("cannot read {}: {error}", path.display());
-    // The handle's own metadata, as `read_to_string` would take for its size.
     let mut file = std::fs::File::open(&path).map_err(failed)?;
     let metadata = file.metadata().map_err(failed)?;
     if reagent_config::guarded::holds_secrets(&metadata) {
         return Err(reagent_config::guarded::refusal(&path));
     }
     let mut original = String::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-    file.read_to_string(&mut original).map_err(failed)?;
+    // Through `take`, so the read asks for no size again: the handle's own
+    // metadata gave it, and the guard checked it.
+    (&mut file)
+        .take(u64::MAX)
+        .read_to_string(&mut original)
+        .map_err(failed)?;
 
     let (text, content, is_error) = match plan {
         Plan::Single {
