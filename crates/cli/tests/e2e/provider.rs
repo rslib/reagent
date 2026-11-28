@@ -17,14 +17,14 @@ const BIN: &str = env!("CARGO_BIN_EXE_reagent");
 
 /// One HTTP request the test server recorded.
 #[derive(Debug)]
-struct Recorded {
+pub(crate) struct Recorded {
     request_line: String,
     headers: Vec<(String, String)>,
 }
 
 impl Recorded {
     /// The value of the header named `name`, or `None`.
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(header, _)| header == name)
@@ -33,7 +33,7 @@ impl Recorded {
 }
 
 /// Serves one request with `reply` as its SSE body and records it.
-async fn serve(reply: &'static str) -> (String, oneshot::Receiver<Recorded>) {
+pub(crate) async fn serve(reply: &'static str) -> (String, oneshot::Receiver<Recorded>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind a port");
     let address = listener.local_addr().expect("the bound address");
     let (sender, receiver) = oneshot::channel();
@@ -81,7 +81,7 @@ const ANTHROPIC_REPLY: &str = concat!(
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
     "data: {\"type\":\"message_stop\"}\n\n"
 );
-const CHAT_REPLY: &str = concat!(
+pub(crate) const CHAT_REPLY: &str = concat!(
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
     "data: [DONE]\n\n"
 );
