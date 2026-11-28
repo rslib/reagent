@@ -2258,7 +2258,10 @@ pub(crate) async fn build_provider(
         .api_key_env
         .as_deref()
         .and_then(|name| std::env::var(name).ok());
-    let file = crate::keys::file_key(
+    let crate::keys::FromFile {
+        key: file,
+        headers: file_header,
+    } = crate::keys::from_file(
         named.as_deref(),
         args.login.as_deref(),
         args.api_key.as_ref(),
@@ -2303,8 +2306,14 @@ pub(crate) async fn build_provider(
         }
     };
     let (credential, source) = credential;
-    // The first of each name wins, so a flag header beats a config header.
-    let header = [args.header.as_slice(), args.config_header.as_slice()].concat();
+    // The first of each name wins: a flag header, then auth.toml, then the
+    // config.
+    let header = [
+        args.header.as_slice(),
+        &file_header,
+        args.config_header.as_slice(),
+    ]
+    .concat();
 
     let provider: Box<dyn Provider> = match &args.provider {
         crate::args::Wire::Anthropic => Box::new(

@@ -117,16 +117,18 @@ fn needs_fetch(target: &Target, refresh: bool, dir: Option<&PathBuf>, now: u64) 
     }
 }
 
-/// The credential of `target` and where it came from: a saved login when it
-/// has one, else its key.
-async fn credential(target: &Target) -> Result<(reagent_ai::Credential, Source), String> {
+/// The credential of `target`, where it came from and its headers from
+/// `auth.toml`: a saved login when it has one, else its key.
+async fn credential(
+    target: &Target,
+) -> Result<(reagent_ai::Credential, Source, Vec<(String, String)>), String> {
     let named = target
         .api_key_env
         .as_deref()
         .and_then(|name| std::env::var(name).ok());
     // A saved ChatGPT login signs in with a token that refreshes; its own
     // header is the bearer the list request needs.
-    let file = crate::keys::file_key(
+    let crate::keys::FromFile { key: file, headers } = crate::keys::from_file(
         named.as_deref(),
         Some(&target.login),
         target.api_key.as_ref(),
@@ -144,6 +146,7 @@ async fn credential(target: &Target) -> Result<(reagent_ai::Credential, Source),
         return Ok((
             reagent_ai::Credential::Session(session),
             Source::Login(target.login.clone()),
+            headers,
         ));
     }
     let (key, source) = api_key(
@@ -165,7 +168,7 @@ async fn credential(target: &Target) -> Result<(reagent_ai::Credential, Source),
         Wire::Anthropic => reagent_ai::Credential::x_api_key(&key)?,
         _ => reagent_ai::Credential::bearer(&key)?,
     };
-    Ok((credential, source))
+    Ok((credential, source, headers))
 }
 
 /// Whether `target` lists its models without a key. The radius preset reads
@@ -210,17 +213,17 @@ async fn fetch(
         #[cfg(feature = "testing")]
         Wire::Fake(_) => return Err("the scripted provider has no model list".into()),
     };
-    let credential = match credential(target).await {
-        Ok((credential, source)) => {
+    let (credential, file_header) = match credential(target).await {
+        Ok((credential, source, headers)) => {
             eprintln!("{}", start_line(profile, target, &source));
-            Some(credential)
+            (Some(credential), headers)
         }
         Err(error) if lists_to_anyone(target) && no_credential(&error) => {
             eprintln!(
                 "reagent: {}: {error}; listing the public models",
                 target.name
             );
-            None
+            (None, Vec::new())
         }
         Err(error) => return Err(error),
     };
@@ -242,7 +245,8 @@ async fn fetch(
         target.models_path,
         auth,
         credential.as_ref(),
-        target.header.clone(),
+        // The first of each name wins, so auth.toml beats the config.
+        [file_header, target.header.clone()].concat(),
         read,
     )
     .await?;

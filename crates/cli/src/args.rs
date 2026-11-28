@@ -1407,8 +1407,9 @@ fn parse_from(
     for (name, value) in &table.headers {
         reagent_ai::check_header(name, value).map_err(|error| format!("config: {error}"))?;
         if looks_secret(name) {
+            let id = table.login.as_deref().or(provider_name).unwrap_or("<id>");
             eprintln!(
-                "reagent: the config header {name} looks like a secret, and tools that edit settings read config.toml; pass it with --header from an env var instead"
+                "reagent: the config header {name} looks like a secret, and tools that edit settings read config.toml; move it to [{id}.headers] in auth.toml next to config.toml"
             );
         }
         config_header.push((name.clone(), value.clone()));

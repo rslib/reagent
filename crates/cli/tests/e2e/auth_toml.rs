@@ -272,3 +272,80 @@ async fn auth_toml_header_flag_beats_a_config_header() {
     let recorded = recorded.await.expect("the server recorded the request");
     assert_eq!(recorded.header("x-team"), Some("flag"));
 }
+
+/// Headers from `auth.toml`, as text and from a command, reach the server.
+/// They beat a config header of the same name and lose to a flag.
+#[tokio::test]
+async fn auth_toml_headers_reach_the_server() {
+    let home = Home::new().await;
+    home.private(
+        &home.config(),
+        "auth.toml",
+        concat!(
+            "[work]\nkey = \"sk-file-5\"\n",
+            "[work.headers]\n",
+            "x-goog-api-key = \"sk-header-1\"\n",
+            "x-cmd-token = { cmd = [\"printf\", \"%s\", \"sk-header-2\"] }\n",
+            "x-team = \"file\"\n",
+            "x-flag = \"file\"\n",
+        ),
+    )
+    .await;
+    let (base, recorded) = serve(CHAT_REPLY).await;
+    let config = providers(
+        &base,
+        &["work"],
+        "[providers.work.headers]\nx-team = \"config\"\n",
+    );
+    home.private(&home.config(), "config.toml", &config).await;
+    let output = home
+        .run(&["--model", "work/m", "--header", "x-flag:flag", "-p", "hi"])
+        .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("sk-header-"), "{stderr}");
+    let recorded = recorded.await.expect("the server recorded the request");
+    assert_eq!(recorded.header("authorization"), Some("Bearer sk-file-5"));
+    assert_eq!(recorded.header("x-goog-api-key"), Some("sk-header-1"));
+    assert_eq!(recorded.header("x-cmd-token"), Some("sk-header-2"));
+    assert_eq!(recorded.header("x-team"), Some("file"));
+    assert_eq!(recorded.header("x-flag"), Some("flag"));
+}
+
+/// When the named variable holds the key, the key command of `auth.toml`
+/// does not run, and a reserved header name fails before its command runs.
+#[tokio::test]
+async fn auth_toml_commands_that_must_not_run() {
+    let home = Home::new().await;
+    let marker = home.root.path().join("ran");
+    let touch = format!("[\"touch\", \"{}\"]", marker.display());
+    home.private(
+        &home.config(),
+        "auth.toml",
+        &format!("[work]\ncmd = {touch}\n"),
+    )
+    .await;
+    let (key, _) = key_with(
+        &home,
+        "work",
+        &[("REAGENT_TEST_AUTH_KEY", "sk-env-3")],
+        |base| providers(base, &["work"], "api_key_env = \"REAGENT_TEST_AUTH_KEY\"\n"),
+    )
+    .await;
+    assert_eq!(key, "sk-env-3");
+    assert!(!tokio::fs::try_exists(&marker).await.unwrap());
+
+    home.private(
+        &home.config(),
+        "auth.toml",
+        &format!(
+            "[work]\nkey = \"sk-file-6\"\n[work.headers]\nauthorization = {{ cmd = {touch} }}\n"
+        ),
+    )
+    .await;
+    let output = home.run(&["--model", "work/m", "-p", "hi"]).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("reserved header name"), "{stderr}");
+    assert!(!tokio::fs::try_exists(&marker).await.unwrap());
+}
