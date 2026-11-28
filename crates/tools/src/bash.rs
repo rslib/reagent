@@ -210,9 +210,6 @@ impl Bash {
                 "the sandbox could not start ({reason}); the command did not run"
             )),
             Fallback::Auto => {
-                if cancel.is_cancelled() {
-                    return ToolOutput::error("cancelled; the command did not run");
-                }
                 if !self.disabled.swap(true, Ordering::Relaxed) {
                     eprintln!(
                         "reagent: the sandbox is not available here ({reason}); bash commands run without it"
@@ -254,6 +251,11 @@ impl Bash {
         timeout_ms: u64,
         cancel: &CancellationToken,
     ) -> Ran {
+        // Every start comes through here, also the fallback outside the
+        // sandbox, so a stopped call starts nothing.
+        if cancel.is_cancelled() {
+            return Ran::plain(ToolOutput::error("cancelled; the command did not run"));
+        }
         if let Some(jobs) = self.job_table(args) {
             return self
                 .start_job(jobs, launcher, &args.command, timeout_ms, cancel)
@@ -2232,6 +2234,29 @@ mod tests {
         assert!(!jobs.any(), "a job was recorded");
         sleep(Duration::from_millis(200)).await;
         assert!(!tmp.path().join("marker").exists());
+    }
+
+    /// A call that is already cancelled starts no process, in the foreground
+    /// or as a job that would outlive it.
+    #[tokio::test]
+    async fn a_cancelled_call_starts_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(JobTable::new());
+        let bash = tool(&tmp).with_jobs(Arc::clone(&jobs));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        for args in [
+            r#"{"command":"touch ran","background":true}"#,
+            r#"{"command":"touch ran"}"#,
+        ] {
+            let output = bash.run(args, &cancel).await;
+            assert!(output.content.contains("cancelled"), "{}", output.content);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !tokio::fs::try_exists(tmp.path().join("ran")).await.unwrap(),
+            "a cancelled call ran its command"
+        );
     }
 
     #[tokio::test]
