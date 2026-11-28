@@ -25,7 +25,7 @@ use reagent_agent::batch::run_one_hooked;
 use reagent_agent::guard::Guard;
 use reagent_agent::hook::CallHook;
 use reagent_agent::tool::{
-    EffectClass, Effects, Object, Registry, Repaired, Reroute, Tool, ToolOutput, parse_args,
+    EffectClass, Effects, Marks, Object, Registry, Repaired, Reroute, Tool, ToolOutput, parse_args,
 };
 use reagent_ai::{Text, ToolCall, ToolSpec};
 use serde_json::Value as JsonValue;
@@ -692,6 +692,9 @@ impl Tool for Codemode {
             let mut running = FuturesUnordered::new();
             let mut queued: VecDeque<Pending> = VecDeque::new();
             let mut calls: Vec<(String, CallStatus)> = Vec::new();
+            // The marks of the inner results stay with this result, so a
+            // dropped script puts back what its calls marked shown.
+            let mut marks = Marks::default();
             let mut open = true;
             let mut busy = 0usize;
             let mut writing = false;
@@ -804,7 +807,10 @@ impl Tool for Codemode {
                             None => open = false,
                         }
                     }
-                    Some((id, at, output)) = running.next(), if busy > 0 => {
+                    Some((id, at, mut output)) = running.next(), if busy > 0 => {
+                        if let Some(output) = output.as_mut() {
+                            marks.append(output.take_marks());
+                        }
                         busy -= 1;
                         if busy == 0 {
                             writing = false;
@@ -903,11 +909,12 @@ impl Tool for Codemode {
                     out.push('\n');
                 }
             }
-            if script.outcome.is_error() {
+            let output = if script.outcome.is_error() {
                 ToolOutput::error(out)
             } else {
                 ToolOutput::ok(out)
-            }
+            };
+            output.with_marks(marks)
         })
     }
 }
@@ -1748,6 +1755,86 @@ mod tests {
     async fn run_code(codemode: &Codemode, code: &str) -> ToolOutput {
         let args = json!({ "code": code }).to_string();
         codemode.run(&args, &CancellationToken::new()).await
+    }
+
+    /// A tool `mark` whose result carries one mark that logs whether it was
+    /// kept, and a tool `stuck` that never ends once it starts.
+    fn marking(
+        kept: &Arc<std::sync::Mutex<Vec<bool>>>,
+        stuck: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Codemode {
+        struct Stuck(ToolSpec, Arc<std::sync::atomic::AtomicBool>);
+        impl Tool for Stuck {
+            fn spec(&self) -> &ToolSpec {
+                &self.0
+            }
+
+            fn run<'a>(
+                &'a self,
+                _args: &'a str,
+                _cancel: &'a CancellationToken,
+            ) -> BoxFuture<'a, ToolOutput> {
+                self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(std::future::pending())
+            }
+        }
+        let mut registry = Registry::new();
+        let log = Arc::clone(kept);
+        registry.add(fake_replying("mark", object(), move || {
+            let log = Arc::clone(&log);
+            let mut marks = Marks::default();
+            marks.push(move |was_kept| log.lock().expect("kept lock").push(was_kept));
+            ToolOutput::ok("marked").with_marks(marks)
+        }));
+        registry.add(Stuck(
+            ToolSpec {
+                name: "stuck".into(),
+                description: "A test tool.".into(),
+                input_schema: object(),
+            },
+            Arc::clone(stuck),
+        ));
+        Codemode::new(Arc::new(registry))
+    }
+
+    #[tokio::test]
+    async fn codemode_keeps_inner_marks_with_its_result() {
+        let kept = Arc::default();
+        let codemode = marking(&kept, &Arc::default());
+        let mut output = run_code(&codemode, "print(await tools.mark({}))").await;
+        assert!(output.content.contains("marked"), "{}", output.content);
+        assert!(kept.lock().expect("kept lock").is_empty(), "decided early");
+        output.take_marks().keep();
+        assert_eq!(*kept.lock().expect("kept lock"), vec![true]);
+    }
+
+    /// A script dropped while it waits on a later call, as a `now` message
+    /// drops it, undoes the marks of the calls that already ended.
+    #[tokio::test]
+    async fn codemode_dropped_undoes_inner_marks() {
+        let kept = Arc::default();
+        let stuck = Arc::default();
+        let codemode = marking(&kept, &stuck);
+        let args = json!({ "code": "await tools.mark({}); await tools.stuck({})" }).to_string();
+        let cancel = CancellationToken::new();
+        // Boxed, so the drop below drops the script and not only a pin.
+        let mut run = Box::pin(codemode.run(&args, &cancel));
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    _ = &mut run => panic!("the script ended"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+                if stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the script never reached the stuck call");
+        assert!(kept.lock().expect("kept lock").is_empty(), "decided early");
+        drop(run);
+        assert_eq!(*kept.lock().expect("kept lock"), vec![false]);
     }
 
     #[test]
