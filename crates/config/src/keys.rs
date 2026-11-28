@@ -188,6 +188,7 @@ mod tests {
             "[a]\nkey = \"sk-secret\"\ntoken = \"sk-secret\"\n",
             "[a]\nkey = [\"sk-secret\"]\n",
             "[a]\nkey = \"sk-secret\n",
+            "[a]\ncmd = \"x, expected sk-secret\"\n",
         ] {
             let path = write(tmp.path(), text, 0o600);
             let error = load(&path).unwrap_err();

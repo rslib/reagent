@@ -569,7 +569,8 @@ fn read(path: &Path) -> Result<Option<Text>, String> {
 /// could hold an api_key.
 pub(crate) fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> String {
     // An "invalid type" or "invalid value" message quotes the value it got.
-    let message = match error.message().split_once(", expected ") {
+    // The last ", expected ": the quoted value may hold the words itself.
+    let message = match error.message().rsplit_once(", expected ") {
         Some((head, expected)) if head.starts_with("invalid ") => {
             format!("invalid value, expected {expected}")
         }
