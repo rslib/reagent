@@ -357,6 +357,15 @@ fn resolve_sandbox(
     Ok((mode, network, hosts, write))
 }
 
+/// Whether a header name reads as one that carries a secret.
+/// `authorization` and `x-api-key` are refused before this.
+fn looks_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["key", "token", "secret"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
 /// Where the task text comes from.
 #[derive(Debug)]
 pub enum TaskSource {
@@ -1395,6 +1404,11 @@ fn parse_from(
     let mut config_header = Vec::new();
     for (name, value) in &table.headers {
         reagent_ai::check_header(name, value).map_err(|error| format!("config: {error}"))?;
+        if looks_secret(name) {
+            eprintln!(
+                "reagent: the config header {name} looks like a secret, and tools that edit settings read config.toml; pass it with --header from an env var instead"
+            );
+        }
         config_header.push((name.clone(), value.clone()));
     }
     config_header.extend(header);
@@ -3124,6 +3138,16 @@ mod tests {
         assert!(parse_with(&["models", "-p", "x"], settings.clone()).is_err());
         assert!(parse_with(&["models", "--model", "fi/m"], settings.clone()).is_err());
         assert!(parse_with(&["-p", "x", "models"], settings).is_err());
+    }
+
+    #[test]
+    fn a_header_that_names_a_key_or_token_looks_secret() {
+        for name in ["X-Goog-Api-Key", "x-auth-token", "Client-Secret"] {
+            assert!(looks_secret(name), "{name}");
+        }
+        for name in ["anthropic-beta", "HTTP-Referer", "x-title"] {
+            assert!(!looks_secret(name), "{name}");
+        }
     }
 
     #[test]
