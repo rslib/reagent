@@ -46,12 +46,12 @@ fn blocks(body: impl FnOnce()) -> u64 {
 }
 
 /// The most bytes one tool result may take: the text's pointer pair, the error
-/// flag, and the three boxed extras, which keep every other result small.
-const TOOL_OUTPUT_BYTES: usize = 48;
+/// flag, and the four boxed extras, which keep every other result small.
+const TOOL_OUTPUT_BYTES: usize = 56;
 
-/// A result is a pointer pair, a flag and three options of a box: the `object`
-/// a script reads in place of the text took the last pointer, and the images of
-/// the result take one more.
+/// A result is a pointer pair, a flag and four options of a box: the `seen`
+/// lines of a read, the `object` a script reads in place of the text, the
+/// images of the result and the marks a tool keeps or undoes with it.
 #[test]
 fn tool_output_grows_by_one_pointer() {
     let _serial = serial();

@@ -96,6 +96,70 @@ pub struct ToolOutput {
     /// The images the tool produced, in call order; `None` for a text
     /// result. Boxed so a result stays one pointer larger than text alone.
     pub images: Option<Box<Vec<reagent_ai::Image>>>,
+    /// What the tool marked when it built this result, such as job output as
+    /// shown; `None` when it marked nothing. See [`Marks`].
+    pub marks: Option<Box<Marks>>,
+}
+
+/// The marks a tool made when it built a result, each to keep only when the
+/// result reaches the model. The batch keeps them when it turns the result
+/// into a message. Dropped before that, as a cancelled call is, each mark is
+/// undone, newest first. A clone holds no marks, so only one copy decides,
+/// and any two compare equal, so a result's equality ignores its marks.
+#[derive(Default)]
+pub struct Marks(Vec<Box<dyn FnOnce(bool) + Send + Sync>>);
+
+impl Marks {
+    /// Adds a mark; `mark` gets `true` when the result is kept and `false`
+    /// when it is dropped.
+    pub fn push(&mut self, mark: impl FnOnce(bool) + Send + Sync + 'static) {
+        self.0.push(Box::new(mark));
+    }
+
+    /// Moves the marks of `other` after these.
+    pub fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
+
+    /// Whether there is no mark.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The result reached the model: keeps every mark.
+    pub fn keep(mut self) {
+        for mark in self.0.drain(..) {
+            mark(true);
+        }
+    }
+}
+
+impl Drop for Marks {
+    fn drop(&mut self) {
+        for mark in self.0.drain(..).rev() {
+            mark(false);
+        }
+    }
+}
+
+impl Clone for Marks {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Marks {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Marks {}
+
+impl std::fmt::Debug for Marks {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Marks({})", self.0.len())
+    }
 }
 
 /// What a script gets in place of a result's text.
@@ -144,6 +208,7 @@ impl ToolOutput {
             seen: None,
             object: None,
             images: None,
+            marks: None,
         }
     }
 
@@ -155,6 +220,7 @@ impl ToolOutput {
             seen: None,
             object: None,
             images: None,
+            marks: None,
         }
     }
 
@@ -177,6 +243,18 @@ impl ToolOutput {
         // batch and the loop; only a read pays the one allocation.
         self.seen = Some(Box::new(seen));
         self
+    }
+
+    /// Attaches the marks to keep or undo with this result; see [`Marks`].
+    #[must_use]
+    pub fn with_marks(mut self, marks: Marks) -> Self {
+        self.marks = (!marks.is_empty()).then(|| Box::new(marks));
+        self
+    }
+
+    /// Takes this result's marks out, to keep or undo with another result.
+    pub fn take_marks(&mut self) -> Marks {
+        self.marks.take().map(|marks| *marks).unwrap_or_default()
     }
 
     /// Makes a script read this result as `object` instead of as its text.

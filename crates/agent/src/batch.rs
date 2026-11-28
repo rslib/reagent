@@ -732,7 +732,8 @@ async fn run_reroute(
     Rerouted::Done(Some(output))
 }
 
-fn result_message(call: &ToolCall, output: ToolOutput) -> Outcome {
+fn result_message(call: &ToolCall, mut output: ToolOutput) -> Outcome {
+    output.take_marks().keep();
     // The message takes the content and the images; `seen` moves out next to it.
     let message = Message::tool_result_with_images(
         call.id.clone(),
@@ -2263,6 +2264,91 @@ mod tests {
                 output
             })
         }
+    }
+
+    /// A tool whose result carries one mark that logs whether it was kept.
+    struct MarkingTool {
+        spec: ToolSpec,
+        kept: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Tool for MarkingTool {
+        fn spec(&self) -> &ToolSpec {
+            &self.spec
+        }
+
+        fn run<'a>(
+            &'a self,
+            _args: &'a str,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, ToolOutput> {
+            let kept = Arc::clone(&self.kept);
+            let mut marks = crate::tool::Marks::default();
+            marks.push(move |was_kept| kept.lock().expect("kept lock").push(was_kept));
+            Box::pin(async move { ToolOutput::ok("marked").with_marks(marks) })
+        }
+    }
+
+    fn marking(kept: &Arc<Mutex<Vec<bool>>>) -> Registry {
+        let mut registry = Registry::new();
+        registry.add(MarkingTool {
+            spec: spec_named("mark"),
+            kept: Arc::clone(kept),
+        });
+        registry
+    }
+
+    /// A hook whose `after` never ends, as a plugin that is still busy.
+    struct Stuck;
+
+    impl CallHook for Stuck {
+        fn before<'a>(&'a self, _tool: &'a str, _args: &'a str) -> BoxFuture<'a, CallVerdict> {
+            Box::pin(async { CallVerdict::Keep })
+        }
+
+        fn after<'a>(
+            &'a self,
+            _tool: &'a str,
+            _args: &'a str,
+            output: ToolOutput,
+        ) -> BoxFuture<'a, ToolOutput> {
+            // Holds the output across the wait, as a real hook does, so only
+            // the batch's drop of this future can drop it.
+            Box::pin(async move {
+                std::future::pending::<()>().await;
+                output
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kept_result_keeps_its_marks() {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let results = run_all(
+            &[call("c1", "mark")],
+            &marking(&kept),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(content_of(&results[0]), "marked");
+        assert_eq!(*kept.lock().expect("kept lock"), vec![true]);
+    }
+
+    /// A cancel while the after hook runs drops the result, so the marks the
+    /// tool made for it are undone and its output is not lost.
+    #[tokio::test]
+    async fn a_result_dropped_in_the_after_hook_undoes_its_marks() {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let registry = marking(&kept).with_hook(Arc::new(Stuck));
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel.cancel();
+        });
+        let results = run_all(&[call("c1", "mark")], &registry, &token).await;
+        assert_eq!(content_of(&results[0]), "cancelled");
+        assert_eq!(*kept.lock().expect("kept lock"), vec![false]);
     }
 
     #[tokio::test]
