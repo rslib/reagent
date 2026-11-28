@@ -138,11 +138,12 @@ So write a rule for the command you mean to see, and let the sandbox hold the re
 
 Three files hold keys and logins: `auth.toml` in the config folder, and `auth.json` and `mcp-auth.json` in the state folder (`~/.local/state/reagent`).
 Reagent's own `read`, `edit`, `write` and `grep` tools refuse them.
-A tool knows each file by its device and inode, so a link to it or another spelling of its path is refused too.
-`grep` leaves them out of a search of a folder.
+A tool knows each file by its device and inode, so a symlink, a hard link or another spelling of its path is refused too.
+`grep` leaves them out of a search of a folder, also as a hard link under another name.
 
 A command in `bash` is a child process, so only the sandbox can stop it.
-On macOS the sandbox denies a command any read or write of the three files, also through a link.
+On macOS the sandbox denies a command any read or write of the three files, also through a symlink, and a command cannot make a hard link to them.
+The rule names a path, so a hard link that was made before, outside the sandbox, stays readable.
 On Linux it does not: Landlock can only add what a process may reach, and reads stay open under `/`.
 
 Some gaps stay open:
