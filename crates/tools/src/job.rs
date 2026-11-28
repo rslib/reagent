@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use reagent_agent::tool::{Tool, ToolOutput, parse_args};
+use reagent_agent::tool::{Marks, Tool, ToolOutput, parse_args};
 use reagent_ai::ToolSpec;
 
 use crate::bash::{self, CAP, CUT_AT, Drained, NOTE_ROOM, OnReap, Outcome, Sink, Spill};
@@ -424,11 +424,20 @@ impl Job {
     }
 
     /// Writes the result text to `out`, the state and the new output since
-    /// the last result, and marks it shown. When `out` holds an earlier
-    /// result and this one would take it past `most` bytes, it writes and
-    /// marks nothing and returns false, so the next call shows it. `spill` is
-    /// this job's, held so `total` counts no byte the spill has not seen.
-    fn report(&self, spill: &Spill, why: Why, out: &mut String, most: usize) -> bool {
+    /// the last result, and marks it shown, with a mark in `marks` that
+    /// undoes this when the result never reaches the model. When `out` holds
+    /// an earlier result and this one would take it past `most` bytes, it
+    /// writes and marks nothing and returns false, so the next call shows
+    /// it. `spill` is this job's, held so `total` counts no byte the spill
+    /// has not seen.
+    fn report(
+        self: &Arc<Self>,
+        spill: &Spill,
+        why: Why,
+        out: &mut String,
+        most: usize,
+        marks: &mut Marks,
+    ) -> bool {
         let mut state = self.lock();
         let new = state.total - state.shown;
         let shown = (new.min(SHOWN as u64) as usize).min(state.ring.len());
@@ -469,14 +478,48 @@ impl Job {
             out.truncate(mark);
             return false;
         }
+        let before = Before {
+            shown: state.shown,
+            matched: state.matched,
+            ended: state.end.is_some(),
+            end_shown: state.end_shown,
+        };
         state.shown = state.total;
         state.matched = false;
-        if state.end.is_some() {
-            state.end_shown = true;
-            state.ring = Vec::new();
-        }
+        state.end_shown |= before.ended;
+        drop(state);
+        let job = Arc::clone(self);
+        marks.push(move |kept| job.settle(kept, &before));
         true
     }
+
+    /// Keeps a report's marks once its result reached the model, else puts
+    /// back what it marked shown, so the next call shows it again. `job` is
+    /// not read-only, so reports of one job never overlap; a later report
+    /// may still come before this one settles, as two calls in one codemode
+    /// script do, which `min` and `|=` undo in any order.
+    fn settle(&self, kept: bool, before: &Before) {
+        let mut state = self.lock();
+        if kept {
+            if state.end_shown {
+                state.ring = Vec::new();
+            }
+            return;
+        }
+        state.shown = state.shown.min(before.shown);
+        state.matched |= before.matched;
+        if before.ended {
+            state.end_shown = before.end_shown;
+        }
+    }
+}
+
+/// What one report changed, to put back when its result is dropped.
+struct Before {
+    shown: u64,
+    matched: bool,
+    ended: bool,
+    end_shown: bool,
 }
 
 fn end_text(outcome: &Outcome, stop: Option<Stop>, out: &mut String) {
@@ -616,7 +659,8 @@ impl JobTool {
             let job = &targets[0];
             job.stop(Stop::Kill);
             self.table.wait_end(job, Instant::now() + STOP_WAIT).await;
-            return ToolOutput::ok(self.reports(&targets, Why::Now, false).await);
+            let (text, marks) = self.reports(&targets, Why::Now, false).await;
+            return ToolOutput::ok(text).with_marks(marks);
         }
         let wait = Duration::from_secs(args.wait_s.unwrap_or(DEFAULT_WAIT_S).min(MAX_WAIT_S));
         let watching = until.as_ref().map(|until| Watching::new(&targets, until));
@@ -635,7 +679,8 @@ impl JobTool {
             }
         };
         drop(watching);
-        ToolOutput::ok(self.reports(&targets, why, args.id.is_none()).await)
+        let (text, marks) = self.reports(&targets, why, args.id.is_none()).await;
+        ToolOutput::ok(text).with_marks(marks)
     }
 
     /// The reports that fit in [`MOST`] bytes, then the line on the other
@@ -645,8 +690,9 @@ impl JobTool {
     /// print take turns. Only a call with `rotate` moves that turn.
     ///
     /// Every wait comes before the first job is marked shown, so a call that
-    /// is dropped shows nothing and marks nothing.
-    async fn reports(&self, targets: &[Arc<Job>], why: Why, rotate: bool) -> String {
+    /// is dropped shows nothing and marks nothing. The marks undo what the
+    /// text marked shown when its result is dropped later.
+    async fn reports(&self, targets: &[Arc<Job>], why: Why, rotate: bool) -> (String, Marks) {
         let mut spills = Vec::with_capacity(targets.len());
         // In the id order of `targets`, so two calls never wait on each other.
         for job in targets {
@@ -671,9 +717,10 @@ impl JobTool {
             order.push((&targets[0], &*spills[0]));
         }
         let mut out = String::new();
+        let mut marks = Marks::default();
         let mut fit = 0;
         for (job, spill) in &order {
-            if !job.report(spill, why, &mut out, MOST - OTHERS_ROOM) {
+            if !job.report(spill, why, &mut out, MOST - OTHERS_ROOM, &mut marks) {
                 break;
             }
             fit += 1;
@@ -687,7 +734,7 @@ impl JobTool {
             self.table.after.store(last, Ordering::Relaxed);
         }
         self.table.others(shown, &mut out);
-        out
+        (out, marks)
     }
 }
 
@@ -800,10 +847,14 @@ mod tests {
                 .await
         }
 
+        /// Runs a call whose result reaches the model, as the batch keeps it.
         async fn wait(&self, args: serde_json::Value) -> ToolOutput {
-            self.job
+            let mut output = self
+                .job
                 .run(&args.to_string(), &CancellationToken::new())
-                .await
+                .await;
+            output.take_marks().keep();
+            output
         }
     }
 
@@ -844,7 +895,10 @@ mod tests {
     ) -> Option<ToolOutput> {
         tokio::select! {
             biased;
-            output = session.job.run(args, cancel) => Some(output),
+            mut output = session.job.run(args, cancel) => {
+                output.take_marks().keep();
+                Some(output)
+            }
             () = cancel.cancelled() => None,
         }
     }
@@ -962,6 +1016,66 @@ mod tests {
         let text = output.content.as_ref();
         assert!(text.starts_with("job 2: matched; "), "{text}");
         assert!(text.ends_with("\nup\nother jobs: 1 running"), "{text}");
+        session.table.stop_all().await;
+    }
+
+    /// A result the batch drops after the call ended, as a cancel while an
+    /// after hook runs does, puts its output back, so the next call shows it.
+    #[tokio::test]
+    async fn job_a_dropped_result_shows_its_output_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        session.start("echo first-line").await;
+        let dropped = session
+            .job
+            .run(r#"{"id":1,"wait_s":5}"#, &CancellationToken::new())
+            .await;
+        assert!(
+            dropped.content.contains("first-line"),
+            "{}",
+            dropped.content
+        );
+        drop(dropped);
+        let output = session.wait(serde_json::json!({ "id": 1 })).await;
+        assert!(output.content.contains("first-line"), "{}", output.content);
+        assert!(output.content.contains("exit code 0"), "{}", output.content);
+        let again = session.wait(serde_json::json!({ "id": 1 })).await;
+        assert!(
+            again.content.contains("[no new output]"),
+            "{}",
+            again.content
+        );
+    }
+
+    /// The undo of a report assumes no two reports of one job overlap, which
+    /// holds while the batch runs `job` calls in reply order.
+    #[test]
+    fn job_is_not_read_only() {
+        assert!(!JobTool::new(Arc::new(JobTable::new())).read_only());
+    }
+
+    /// A dropped report of an end an earlier kept result showed leaves that
+    /// end shown, so no later call shows it again.
+    #[tokio::test]
+    async fn job_a_dropped_result_keeps_an_end_shown_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        session.start("echo done").await;
+        let ended = session.wait(serde_json::json!({ "id": 1 })).await;
+        assert!(ended.content.contains("exit code 0"), "{}", ended.content);
+        session.start("sleep 60").await;
+        let dropped = session
+            .job
+            .run(r#"{"id":1,"wait_s":0}"#, &CancellationToken::new())
+            .await;
+        drop(dropped);
+        let output = session.wait(serde_json::json!({ "wait_s": 0 })).await;
+        assert!(output.content.starts_with("job 2: "), "{}", output.content);
+        assert!(
+            !output.content.contains("not shown yet"),
+            "{}",
+            output.content
+        );
         session.table.stop_all().await;
     }
 
