@@ -2303,7 +2303,8 @@ pub(crate) async fn build_provider(
         }
     };
     let (credential, source) = credential;
-    let header = args.header.clone();
+    // The first of each name wins, so a flag header beats a config header.
+    let header = [args.header.as_slice(), args.config_header.as_slice()].concat();
 
     let provider: Box<dyn Provider> = match &args.provider {
         crate::args::Wire::Anthropic => Box::new(

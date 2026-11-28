@@ -246,3 +246,29 @@ async fn auth_toml_read_through_a_link_is_refused() {
     assert!(stdout.contains("holds reagent's secrets"), "{stdout}");
     assert!(!stdout.contains("sk-file-4"), "{stdout}");
 }
+
+/// A `--header` flag replaces a config header of the same name.
+#[tokio::test]
+async fn auth_toml_header_flag_beats_a_config_header() {
+    let home = Home::new().await;
+    let (base, recorded) = serve(CHAT_REPLY).await;
+    let config = providers(
+        &base,
+        &["work"],
+        "api_key_env = \"REAGENT_TEST_AUTH_KEY\"\n[providers.work.headers]\nx-team = \"config\"\n",
+    );
+    home.private(&home.config(), "config.toml", &config).await;
+    let output = home
+        .run_with(
+            &["--model", "work/m", "--header", "x-team:flag", "-p", "hi"],
+            &[("REAGENT_TEST_AUTH_KEY", "sk-env-2")],
+        )
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recorded = recorded.await.expect("the server recorded the request");
+    assert_eq!(recorded.header("x-team"), Some("flag"));
+}

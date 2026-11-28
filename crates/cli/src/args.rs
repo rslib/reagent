@@ -219,6 +219,9 @@ pub struct Args {
     pub login: Option<String>,
     /// Extra request headers from `--header`, in order.
     pub header: Vec<(String, String)>,
+    /// Extra request headers from the provider table. A flag header of the
+    /// same name wins.
+    pub config_header: Vec<(String, String)>,
     /// The cap on reply tokens, thinking included.
     pub max_tokens: u32,
     /// How much reasoning the provider may spend, in its own words: a level
@@ -1410,8 +1413,6 @@ fn parse_from(
         }
         config_header.push((name.clone(), value.clone()));
     }
-    config_header.extend(header);
-    let header = config_header;
     // The lists fold in layer order: the config files, each flag as written,
     // and for `policy` the model's table before the flags.
     let mut folded = settings.policy.clone().unwrap_or_default();
@@ -1540,6 +1541,7 @@ fn parse_from(
             .or(table.api_key_env)
             .or_else(|| built_in.map(|preset| preset.api_key_env.to_string())),
         header,
+        config_header,
         max_tokens: max_tokens
             .or(model_table.max_tokens)
             .or(settings.max_tokens)
@@ -3206,12 +3208,10 @@ mod tests {
         assert_eq!(args.base_url.as_deref(), Some("https://fi.example/v1"));
         assert_eq!(args.api_key_env.as_deref(), Some("FI_KEY"));
         assert_eq!(args.model, "glm-5.3-flash");
+        assert_eq!(args.header, [("x-team".to_string(), "b".to_string())]);
         assert_eq!(
-            args.header,
-            vec![
-                ("x-team".to_string(), "a".to_string()),
-                ("x-team".to_string(), "b".to_string())
-            ]
+            args.config_header,
+            [("x-team".to_string(), "a".to_string())]
         );
         assert_eq!(args.policy, vec!["budget", "compact", "mask", "snapshot"]);
     }
