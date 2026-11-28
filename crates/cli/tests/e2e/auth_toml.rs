@@ -46,7 +46,12 @@ impl Home {
     }
 
     async fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[]).await
+    }
+
+    async fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new(BIN)
+            .envs(env.iter().copied())
             .env("XDG_CONFIG_HOME", self.root.path().join("config"))
             .env("XDG_STATE_HOME", self.root.path().join("state"))
             .env("REAGENT_MODELS_DEV_URL", "http://127.0.0.1:1")
@@ -74,11 +79,21 @@ fn providers(base: &str, names: &[&str], extra: &str) -> String {
 /// Runs `--model <name>/m` against a fresh server and gives the key the
 /// server got and the run's stderr.
 async fn key_of(home: &Home, name: &str, config: impl Fn(&str) -> String) -> (String, String) {
+    key_with(home, name, &[], config).await
+}
+
+/// [`key_of`] with `env` set for the run.
+async fn key_with(
+    home: &Home,
+    name: &str,
+    env: &[(&str, &str)],
+    config: impl Fn(&str) -> String,
+) -> (String, String) {
     let (base, recorded) = serve(CHAT_REPLY).await;
     home.private(&home.config(), "config.toml", &config(&base))
         .await;
     let model = format!("{name}/m");
-    let output = home.run(&["--model", &model, "-p", "hi"]).await;
+    let output = home.run_with(&["--model", &model, "-p", "hi"], env).await;
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.success(),
@@ -91,7 +106,14 @@ async fn key_of(home: &Home, name: &str, config: impl Fn(&str) -> String) -> (St
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default()
         .to_string();
-    for secret in ["sk-file-", "sk-cmd-", "sk-config-", "sk-home-", "sk-work-"] {
+    for secret in [
+        "sk-file-",
+        "sk-cmd-",
+        "sk-config-",
+        "sk-home-",
+        "sk-work-",
+        "sk-env-",
+    ] {
         assert!(!stderr.contains(secret), "{stderr}");
         assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
     }
@@ -146,6 +168,27 @@ async fn auth_toml_key_beats_a_config_key_which_warns() {
     })
     .await;
     assert_eq!(key, "sk-file-2");
+    assert!(stderr.contains("holds an api_key"), "{stderr}");
+}
+
+/// The variable a table names wins, and the config key still warns.
+#[tokio::test]
+async fn auth_toml_config_key_warns_when_a_variable_wins() {
+    let home = Home::new().await;
+    let (key, stderr) = key_with(
+        &home,
+        "work",
+        &[("REAGENT_TEST_AUTH_KEY", "sk-env-1")],
+        |base| {
+            providers(
+                base,
+                &["work"],
+                "api_key_env = \"REAGENT_TEST_AUTH_KEY\"\napi_key = \"sk-config-3\"\n",
+            )
+        },
+    )
+    .await;
+    assert_eq!(key, "sk-env-1");
     assert!(stderr.contains("holds an api_key"), "{stderr}");
 }
 
