@@ -26,9 +26,13 @@ impl Net<'_> {
     }
 }
 
-/// The Seatbelt profile: read and run anywhere, write only in `write` and a
-/// few devices, signal only processes of this sandbox.
-pub fn seatbelt_profile(net: Net<'_>, write: &[PathBuf]) -> Result<String, String> {
+/// The Seatbelt profile: read and run anywhere but the files of `hide`, write
+/// only in `write` and a few devices, signal only processes of this sandbox.
+pub fn seatbelt_profile(
+    net: Net<'_>,
+    write: &[PathBuf],
+    hide: &[PathBuf],
+) -> Result<String, String> {
     let mut profile = String::from(concat!(
         "(version 1)\n",
         "(import \"system.sb\")\n",
@@ -48,22 +52,20 @@ pub fn seatbelt_profile(net: Net<'_>, write: &[PathBuf]) -> Result<String, Strin
         " (literal \"/dev/dtracehelper\") (regex #\"^/dev/tty\") (regex #\"^/dev/fd/\"))\n",
     ));
     for dir in write {
-        let text = dir
-            .to_str()
-            .ok_or_else(|| format!("write folder is not UTF-8: {}", dir.display()))?;
-        let mut quoted = String::with_capacity(text.len());
-        for ch in text.chars() {
-            if ch == '"' || ch == '\\' {
-                quoted.push('\\');
-            }
-            quoted.push(ch);
-        }
+        let quoted = quoted(dir, "write folder")?;
         // `subpath` matches the folder itself too, so without the deny a
         // command could remove it and put a link in its place for a later run.
         profile.push_str("(allow file-write* (subpath \"");
         profile.push_str(&quoted);
         profile.push_str("\"))\n(deny file-write* (literal \"");
         profile.push_str(&quoted);
+        profile.push_str("\"))\n");
+    }
+    // After the write rules, since the last rule that matches wins. Seatbelt
+    // checks the resolved path, so a link to the file is refused too.
+    for file in hide {
+        profile.push_str("(deny file-read* file-write* (literal \"");
+        profile.push_str(&quoted(file, "hidden file")?);
         profile.push_str("\"))\n");
     }
     match net {
@@ -88,12 +90,28 @@ pub fn seatbelt_profile(net: Net<'_>, write: &[PathBuf]) -> Result<String, Strin
     Ok(profile)
 }
 
-/// Sandboxes this process and every child it starts: read and run anywhere,
-/// write only in `write` (canonical folders), and open network connections
-/// only where `net` allows them.
+/// `path` quoted for a Seatbelt string.
+fn quoted(path: &std::path::Path, what: &str) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{what} is not UTF-8: {}", path.display()))?;
+    let mut quoted = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '"' || ch == '\\' {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    Ok(quoted)
+}
+
+/// Sandboxes this process and every child it starts: read and run anywhere
+/// but the files of `hide` (canonical paths), write only in `write`
+/// (canonical folders), and open network connections only where `net` allows
+/// them.
 #[cfg(target_os = "macos")]
-pub fn restrict(net: Net<'_>, write: &[PathBuf]) -> Result<(), String> {
-    seatbelt::apply(&seatbelt_profile(net, write)?)
+pub fn restrict(net: Net<'_>, write: &[PathBuf], hide: &[PathBuf]) -> Result<(), String> {
+    seatbelt::apply(&seatbelt_profile(net, write, hide)?)
 }
 
 #[cfg(target_os = "macos")]
@@ -139,8 +157,11 @@ mod seatbelt {
 /// has already put this process in a namespace whose only interface is
 /// loopback, so a socket reaches nothing but the bridge. It may only be passed
 /// after that setup said `Ok`; a failed one is [`Net::Off`].
+///
+/// Landlock can only add what a program may reach, and reads are open under
+/// `/`, so `hide` hides nothing here.
 #[cfg(target_os = "linux")]
-pub fn restrict(net: Net<'_>, write: &[PathBuf]) -> Result<(), String> {
+pub fn restrict(net: Net<'_>, write: &[PathBuf], _hide: &[PathBuf]) -> Result<(), String> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, PathBeneath, Ruleset, RulesetAttr, RulesetCreatedAttr,
         RulesetStatus, path_beneath_rules,
@@ -1125,7 +1146,7 @@ mod netns {
 
 /// No sandbox exists on this system.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn restrict(_net: Net<'_>, _write: &[PathBuf]) -> Result<(), String> {
+pub fn restrict(_net: Net<'_>, _write: &[PathBuf], _hide: &[PathBuf]) -> Result<(), String> {
     Err("no sandbox on this system".into())
 }
 
@@ -1135,7 +1156,8 @@ mod tests {
 
     #[test]
     fn sandbox_exec_profile_grants_write_only_in_the_write_folders() {
-        let profile = seatbelt_profile(Net::Off, &[PathBuf::from("/w/a\"b")]).expect("a profile");
+        let profile =
+            seatbelt_profile(Net::Off, &[PathBuf::from("/w/a\"b")], &[]).expect("a profile");
         assert!(profile.contains("(allow process-exec)"), "{profile}");
         assert!(
             profile.contains("(allow file-write* (subpath \"/w/a\\\"b\"))"),
@@ -1147,14 +1169,30 @@ mod tests {
         );
         assert!(!profile.contains("(allow network*)"), "{profile}");
         assert!(
-            seatbelt_profile(Net::All, &[])
+            seatbelt_profile(Net::All, &[], &[])
                 .expect("a profile")
                 .contains("(allow network*)\n")
         );
         assert!(
-            seatbelt_profile(Net::Off, &[])
+            seatbelt_profile(Net::Off, &[], &[])
                 .expect("a profile")
                 .ends_with("(system-network)\n")
+        );
+    }
+
+    #[test]
+    fn sandbox_exec_profile_hides_the_files_after_the_write_rules() {
+        let profile = seatbelt_profile(
+            Net::Off,
+            &[PathBuf::from("/c")],
+            &[PathBuf::from("/c/auth.toml")],
+        )
+        .expect("a profile");
+        let deny = "(deny file-read* file-write* (literal \"/c/auth.toml\"))\n";
+        let at = profile.find(deny).expect("the deny");
+        assert!(
+            at > profile.find("(subpath \"/c\")").expect("the write rule"),
+            "{profile}"
         );
     }
 
@@ -1165,6 +1203,7 @@ mod tests {
                 proxy: 5555,
                 local: &[8080, 9000],
             },
+            &[],
             &[],
         )
         .expect("a profile");
@@ -1183,6 +1222,7 @@ mod tests {
                 proxy: 5555,
                 local: &[],
             },
+            &[],
             &[],
         )
         .expect("a profile");

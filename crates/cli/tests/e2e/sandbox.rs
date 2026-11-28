@@ -387,6 +387,53 @@ async fn helper(write: &Path, script: &str) -> std::process::Output {
         .expect("the binary runs")
 }
 
+/// Under the macOS sandbox a command cannot read `auth.toml`, by its own path
+/// or through a link in a write folder, while a plain file next to it reads.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sandbox_exec_hides_the_secret_files_from_a_command() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tokio::fs::canonicalize(tmp.path())
+        .await
+        .expect("canonical");
+    let config = root.join("config/reagent");
+    tokio::fs::create_dir_all(&config)
+        .await
+        .expect("config folder");
+    let secret = config.join("auth.toml");
+    tokio::fs::write(&secret, "[a]\nkey = \"sk-secret\"\n")
+        .await
+        .expect("auth.toml");
+    tokio::fs::write(config.join("plain.txt"), "plain\n")
+        .await
+        .expect("plain file");
+    let work = root.join("work");
+    tokio::fs::create_dir(&work).await.expect("work folder");
+    tokio::fs::symlink(&secret, work.join("link"))
+        .await
+        .expect("link");
+    let output = Command::new(BIN)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .args(["--sandbox-exec", "--write"])
+        .arg(&work)
+        .args(["--", "sh", "-c"])
+        .arg(format!(
+            "cat {0}/plain.txt; cat {0}/auth.toml; cat link; true",
+            config.display()
+        ))
+        .current_dir(&work)
+        .output()
+        .await
+        .expect("the binary runs");
+    if unavailable(&output) {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("plain"), "{stdout}");
+    assert!(!stdout.contains("sk-secret"), "{stdout}");
+}
+
 /// True when the helper reported that the sandbox could not start here.
 fn unavailable(output: &std::process::Output) -> bool {
     output.status.code() == Some(125)

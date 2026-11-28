@@ -113,6 +113,15 @@ pub fn any_named<'a>(mut rels: impl Iterator<Item = &'a str>) -> bool {
     })
 }
 
+/// The resolved path of each guarded file, for a sandbox that hides them.
+pub fn files() -> Vec<PathBuf> {
+    known()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .paths
+        .clone()
+}
+
 /// The error a tool gives for a file that holds secrets.
 pub fn refusal(path: &Path) -> String {
     format!(

@@ -359,7 +359,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<Infallible, Failure> 
     // The fence comes first: on Linux the namespace it makes has to be there
     // before Landlock, and a step that fails is the no-network one.
     let net = fence(&policy);
-    reagent_sandbox::restrict(net, &write)?;
+    reagent_sandbox::restrict(net, &write, &reagent_config::guarded::files())?;
     if policy.keep_group {
         reagent_sandbox::keep_group()?;
     }
