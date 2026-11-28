@@ -2015,7 +2015,7 @@ impl Source {
 }
 
 /// The API key and where it came from: the chosen variable when set and not
-/// empty, else the key from the config, else the saved login `login`, else the
+/// empty, else `file`, the key of `auth.toml` or the config, else the saved login `login`, else the
 /// wire's default variable. `var` names the variable read, the chosen one or
 /// the wire default.
 fn resolve_key(

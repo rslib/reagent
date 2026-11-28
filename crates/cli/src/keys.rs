@@ -39,11 +39,11 @@ pub(crate) async fn file_key(
     id: Option<&str>,
     config: Option<&Secret>,
 ) -> Result<Option<FileKey>, String> {
-    if named.is_some_and(|key| !key.is_empty()) {
-        return Ok(None);
-    }
     if config.is_some() {
         warn_config_key(id.unwrap_or_default());
+    }
+    if named.is_some_and(|key| !key.is_empty()) {
+        return Ok(None);
     }
     if let Some(id) = id {
         match load().await?.get(id) {
