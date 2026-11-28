@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod contacts;
 pub mod glob;
+pub mod guarded;
 pub mod keys;
 pub mod mcp;
 pub mod permissions;

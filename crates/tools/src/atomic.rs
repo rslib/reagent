@@ -54,6 +54,12 @@ fn temp_path(target: &Path) -> PathBuf {
 )]
 fn write_and_rename(target: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
     let permissions = match std::fs::metadata(target) {
+        Ok(metadata) if reagent_config::guarded::holds_secrets(&metadata) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                reagent_config::guarded::refusal(target),
+            ));
+        }
         Ok(metadata) => Some(metadata.permissions()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),

@@ -118,6 +118,15 @@ impl Grep {
         };
         let truncated = listing.truncated;
         let mut files = listing.files;
+        // The walk does not follow links, so a file that holds secrets shows
+        // up only under its own name. The root resolves only when one does.
+        if reagent_config::guarded::any_named(files.iter().map(|file| file.rel.as_str())) {
+            let guarded = match tokio::fs::canonicalize(&root).await {
+                Ok(resolved) => reagent_config::guarded::under(&resolved),
+                Err(_) => Vec::new(),
+            };
+            files.retain(|file| !guarded.iter().any(|path| path == Path::new(&file.rel)));
+        }
         if let Some(glob) = args.glob.as_deref() {
             files.retain(|file| glob_matches(glob, &file.rel));
         }
@@ -142,6 +151,9 @@ fn one_file(
     given: Option<Arc<str>>,
 ) -> Result<(PathBuf, Option<Hits>), String> {
     match std::fs::metadata(&root) {
+        Ok(meta) if reagent_config::guarded::holds_secrets(&meta) => {
+            Err(reagent_config::guarded::refusal(&root))
+        }
         Ok(meta) if meta.is_file() => {
             let rel = given.as_deref().unwrap_or_default().to_string();
             let hits = search_batch(&[File { rel, raw: None }], &dir, &matcher, None);

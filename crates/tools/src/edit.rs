@@ -235,10 +235,19 @@ impl Edit {
 
 /// The file work of one edit, in the one blocking job it runs in: the read,
 /// the match, and the atomic write of the new text.
-#[expect(clippy::disallowed_methods, reason = "runs inside spawn_blocking")]
+#[expect(clippy::disallowed_types, reason = "runs inside spawn_blocking")]
 fn edit_file(path: PathBuf, plan: Plan) -> Result<Edited, String> {
-    let original = std::fs::read_to_string(&path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    use std::io::Read as _;
+
+    let failed = |error: std::io::Error| format!("cannot read {}: {error}", path.display());
+    // The handle's own metadata, as `read_to_string` would take for its size.
+    let mut file = std::fs::File::open(&path).map_err(failed)?;
+    let metadata = file.metadata().map_err(failed)?;
+    if reagent_config::guarded::holds_secrets(&metadata) {
+        return Err(reagent_config::guarded::refusal(&path));
+    }
+    let mut original = String::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.read_to_string(&mut original).map_err(failed)?;
 
     let (text, content, is_error) = match plan {
         Plan::Single {

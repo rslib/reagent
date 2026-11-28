@@ -108,6 +108,9 @@ fn read_file(path: PathBuf, offset: u64, limit: usize) -> Result<Loaded, String>
     // The size and the modified time, which the re-read note keeps, come from
     // the open handle's own metadata: they name the file this read saw.
     let metadata = file.metadata().map_err(failed)?;
+    if reagent_config::guarded::holds_secrets(&metadata) {
+        return Err(reagent_config::guarded::refusal(&path));
+    }
     let size = metadata.len();
     let mut probe = [0_u8; BINARY_PROBE];
     let probe_len = file.read(&mut probe).map_err(failed)?;
@@ -602,6 +605,65 @@ mod tests {
 
     fn tool(tmp: &tempfile::TempDir) -> Read {
         Read::new(tmp.path())
+    }
+
+    /// A file that holds reagent's secrets is refused by read, edit, write and
+    /// grep, by its own path and through a symlink, and grep's walk skips it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_tools_refuse_a_file_that_holds_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tokio::fs::canonicalize(tmp.path()).await.unwrap();
+        let secret = root.join("auth.toml");
+        tokio::fs::write(&secret, "[a]\nkey = \"sk-secret\"\n")
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("plain.txt"), "sk-secret\n")
+            .await
+            .unwrap();
+        tokio::fs::symlink(&secret, root.join("link"))
+            .await
+            .unwrap();
+        reagent_config::guarded::guard(&secret);
+        let cancel = CancellationToken::new();
+        for path in ["auth.toml", "link"] {
+            let calls: [(&dyn Tool, String); 4] = [
+                (&Read::new(&root), format!(r#"{{"path":"{path}"}}"#)),
+                (
+                    &crate::edit::Edit::new(&root),
+                    format!(r#"{{"path":"{path}","old_string":"sk-secret","new_string":"x"}}"#),
+                ),
+                (
+                    &crate::write::Write::new(&root),
+                    format!(r#"{{"path":"{path}","content":"x"}}"#),
+                ),
+                (
+                    &crate::grep::Grep::new(&root),
+                    format!(r#"{{"pattern":"sk-secret","path":"{path}"}}"#),
+                ),
+            ];
+            for (tool, args) in calls {
+                let output = tool.run(&args, &cancel).await;
+                assert!(output.is_error, "{args}: {}", output.content);
+                assert!(
+                    output.content.contains("secrets"),
+                    "{args}: {}",
+                    output.content
+                );
+                assert!(
+                    !output.content.contains("sk-secret\""),
+                    "{args}: {}",
+                    output.content
+                );
+            }
+        }
+        let walked = crate::grep::Grep::new(&root)
+            .run(r#"{"pattern":"sk-secret"}"#, &cancel)
+            .await;
+        assert!(walked.content.contains("plain.txt"), "{}", walked.content);
+        assert!(!walked.content.contains("auth.toml"), "{}", walked.content);
+        let kept = tokio::fs::read_to_string(&secret).await.unwrap();
+        assert!(kept.contains("sk-secret"), "the secret file is unchanged");
     }
 
     async fn write(tmp: &tempfile::TempDir, name: &str, contents: &str) -> PathBuf {

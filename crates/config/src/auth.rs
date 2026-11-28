@@ -211,6 +211,11 @@ pub fn dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// The folder of the saved logins, without moving an old auth file there.
+pub(crate) fn dir_quiet() -> Option<PathBuf> {
+    dir_from(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+}
+
 fn dir_from(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     let base = match xdg.filter(|value| !value.is_empty()) {
         Some(xdg) => PathBuf::from(xdg),
@@ -337,7 +342,9 @@ pub fn write(dir: &Path, logins: &Logins) -> Result<(), String> {
     std::fs::rename(&temp, &path).map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         fail(error)
-    })
+    })?;
+    crate::guarded::guard(&path);
+    Ok(())
 }
 
 /// The whole file as JSON, pretty, one entry per line.

@@ -240,7 +240,9 @@ fn write_locked(dir: &Path, store: &Store) -> Result<(), Error> {
     std::fs::rename(&temp, &path).map_err(|error| {
         let _ = std::fs::remove_file(&temp);
         failed(&path, &error)
-    })
+    })?;
+    reagent_config::guarded::guard(&path);
+    Ok(())
 }
 
 /// Makes `dir`, readable by you only, when it is not there yet.
