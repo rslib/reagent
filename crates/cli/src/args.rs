@@ -174,6 +174,10 @@ pub struct Args {
     pub task: Option<TaskSource>,
     /// What the run does with the session store.
     pub sessions: Sessions,
+    /// The id a worker gives the new session it starts, from the hidden
+    /// `--session-id`: `reagent acp` starts a session with no prompt yet
+    /// again, under another profile, and the editor keeps the id it has.
+    pub session_id: Option<String>,
     /// Whether `--model` named the model.
     pub model_given: bool,
     /// Whether `--provider` named the provider wire.
@@ -1011,6 +1015,7 @@ fn parse_from(
 ) -> Result<Outcome, String> {
     let mut task: Option<TaskSource> = None;
     let mut sessions = Sessions::New;
+    let mut session_id: Option<String> = None;
     let mut model_given = false;
     let mut provider_given = false;
     // A `--resume` whose reference is the next argument.
@@ -1096,6 +1101,12 @@ fn parse_from(
                 choose(&mut sessions, Sessions::Fork { reference, turn })?;
             }
             lexopt::Arg::Long("no-session") => choose(&mut sessions, Sessions::None)?,
+            lexopt::Arg::Long("session-id") => {
+                let value = parser
+                    .value()
+                    .map_err(|_| "missing value for --session-id".to_string())?;
+                session_id = Some(value.into_string().map_err(|_| bad("--session-id"))?);
+            }
             lexopt::Arg::Long("provider") => {
                 let value = parser
                     .value()
@@ -1260,6 +1271,14 @@ fn parse_from(
     }
     if worker && matches!(sessions, Sessions::None) {
         return Err("--no-session is not for a worker: it needs a journal".into());
+    }
+    if let Some(id) = &session_id {
+        if !worker || !matches!(sessions, Sessions::New) {
+            return Err("--session-id is only for a worker that starts a new session".into());
+        }
+        if !reagent_config::valid_name(id) {
+            return Err(format!("invalid session id {id}"));
+        }
     }
     // A client of the protocol is told what happens to the session, and the
     // requests it answers name its records, so its run speaks `--json` and
@@ -1520,6 +1539,7 @@ fn parse_from(
     Ok(Outcome::Run(Box::new(Args {
         task,
         sessions,
+        session_id,
         model_given,
         provider_given,
         json,
@@ -2282,6 +2302,26 @@ mod tests {
         match parse_worker(&["-p", "x"]) {
             Ok(Outcome::Run(args)) => assert!(!args.serve, "a worker serves already"),
             other => panic!("expected a worker run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_id_is_only_for_a_worker_that_starts_a_session() {
+        match parse_worker(&["--session-id", "01ABC"]) {
+            Ok(Outcome::Run(args)) => assert_eq!(args.session_id.as_deref(), Some("01ABC")),
+            other => panic!("expected a worker run, got {other:?}"),
+        }
+        for (args, worker) in [
+            (&["--session-id", "01ABC", "-p", "x"][..], false),
+            (&["--session-id", "01ABC", "-c"][..], true),
+            (&["--session-id", "../x"][..], true),
+        ] {
+            let outcome = if worker {
+                parse_worker(args)
+            } else {
+                parse(args)
+            };
+            assert!(outcome.is_err(), "{args:?}: {outcome:?}");
         }
     }
 

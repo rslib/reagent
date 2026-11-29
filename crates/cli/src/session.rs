@@ -157,6 +157,8 @@ pub struct Ask<'a> {
     pub cwd: &'a Path,
     /// The profile of the run, if one was given.
     pub profile: Option<&'a str>,
+    /// The id a new session takes, when the run names one.
+    pub id: Option<&'a str>,
     /// The provider of the run.
     pub provider: &'a str,
     /// The model of the run.
@@ -438,8 +440,11 @@ fn create(
     fork: Option<ForkPoint>,
     parent: Option<(Resumed, Meta)>,
 ) -> Result<Plan, String> {
-    let id = paths::new_session_id();
+    let id = ask.id.map_or_else(paths::new_session_id, str::to_owned);
     let dir = folder.join(&id);
+    if ask.id.is_some() && std::fs::exists(&dir).map_err(|error| error.to_string())? {
+        return Err(format!("session {id} exists"));
+    }
     let (resumed, title) = match parent {
         Some((resumed, meta)) if !meta.title.is_empty() => (Some(resumed), meta.title),
         Some((resumed, _)) => (Some(resumed), title(ask.title)),

@@ -1312,6 +1312,7 @@ async fn stored_model(
     let sessions = args.sessions.clone();
     let cwd = cwd.to_path_buf();
     let profile = args.profile.clone();
+    let id = args.session_id.clone();
     let provider = args.provider_name.clone().unwrap_or_default();
     let model = args.model.clone();
     let title = title.to_owned();
@@ -1321,6 +1322,7 @@ async fn stored_model(
             sessions: &sessions,
             cwd: &cwd,
             profile: profile.as_deref(),
+            id: id.as_deref(),
             provider: &provider,
             model: &model,
             title: &title,
@@ -1361,6 +1363,7 @@ async fn plan_session(
     let sessions = args.sessions.clone();
     let cwd = cwd.to_path_buf();
     let profile = args.profile.clone();
+    let id = args.session_id.clone();
     let provider = args.provider_name.clone().unwrap_or_default();
     let model = args.model.clone();
     let title = title.to_owned();
@@ -1372,6 +1375,7 @@ async fn plan_session(
             sessions: &sessions,
             cwd: &cwd,
             profile: profile.as_deref(),
+            id: id.as_deref(),
             provider: &provider,
             model: &model,
             title: &title,

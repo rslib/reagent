@@ -395,22 +395,39 @@ fn words(given: impl IntoIterator<Item = OsString>, choice: Choice<'_>) -> Vec<O
 fn session_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "-c" | "--continue" | "-p" | "--print" | "-r" | "--resume" | "--fork" | "--no-session"
+        "-c" | "--continue"
+            | "-p"
+            | "--print"
+            | "-r"
+            | "--resume"
+            | "--fork"
+            | "--no-session"
+            | "--session-id"
     ) || attached(flag)
 }
 
 /// Whether `flag` carries the value of a session choice itself, as `-ptask`,
 /// `-rref`, `--print=task`, `--resume=ref` and `--fork=ref` write it.
 fn attached(flag: &str) -> bool {
-    ["-p", "-r", "--print=", "--resume=", "--fork="]
-        .iter()
-        .any(|name| flag.len() > name.len() && flag.starts_with(name))
+    [
+        "-p",
+        "-r",
+        "--print=",
+        "--resume=",
+        "--fork=",
+        "--session-id=",
+    ]
+    .iter()
+    .any(|name| flag.len() > name.len() && flag.starts_with(name))
 }
 
 /// Whether dropping `flag` also drops the word after it, since the value sits
 /// there and not in the word itself.
 fn drop_value(flag: &str) -> bool {
-    matches!(flag, "-p" | "--print" | "-r" | "--resume" | "--fork")
+    matches!(
+        flag,
+        "-p" | "--print" | "-r" | "--resume" | "--fork" | "--session-id"
+    )
 }
 
 /// Whether `flag` reads its value from the word after it, so that word is no
@@ -711,6 +728,29 @@ mod tests {
             .map(OsString::from)
             .collect();
         assert_eq!(flags, want);
+    }
+
+    /// A session a worker started under a given id is its own: the worker of
+    /// another session drops the id, so it starts or picks its own.
+    #[test]
+    fn worker_flags_drop_a_given_session_id() {
+        let given = ["--session-id", "s0", "--model", "m"];
+        let want: Vec<OsString> = ["worker", "--model", "m"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(new_flags(given.iter().map(OsString::from)), want);
+        let mut resumed = want;
+        resumed.extend(["--resume", "s1"].map(OsString::from));
+        assert_eq!(
+            resume_flags(given.iter().map(OsString::from), "s1"),
+            resumed
+        );
+        let given = ["--session-id=s0", "--model", "m"];
+        assert_eq!(
+            new_flags(given.iter().map(OsString::from)),
+            ["worker", "--model", "m"].map(OsString::from)
+        );
     }
 
     /// The worker of a fork names the session it forks from, in the place of
