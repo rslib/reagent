@@ -411,7 +411,7 @@ mod tests {
     const ROOT_RULES: &str = "# comment\n\\#hash.txt\n\\!bang.txt\n*.log\n!keep.log\n/rooted.txt\n\
 build/\ndocs/*.md\n!docs/keep.md\n**/cache\nlogs/**\na/**/z.txt\ntemp?.dat\n[abc]file.txt\n\
 [!a-c]x.txt\n[[:digit:]]num.txt\n*.[ch]\nspace\\ \ntrail.txt   \nfoo**bar\n/dir_a/*/inner.txt\n\
-*.tmp\n\\*star.txt\nout/\n!out/keep.txt\ncrlf.txt\r\nab**/*.b\n/a**/a\n";
+*.tmp\n\\*star.txt\nout/\n!out/keep.txt\ncrlf.txt\r\n";
     const SUB_RULES: &str = "*.txt\n!important.txt\n/local.md\ndeep/\n";
     const OTHER_RULES: &str = "!x.txt\n/y.txt\n";
     const FILES: &[&str] = &[
@@ -513,6 +513,33 @@ build/\ndocs/*.md\n!docs/keep.md\n**/cache\nlogs/**\na/**/z.txt\ntemp?.dat\n[abc
             }
         }
         false
+    }
+
+    /// A `**` that a `/` does not bound on both sides. git up to 2.55 lets it
+    /// match zero characters, so `ab**/` also matches a bare `ab`; git 2.56
+    /// reads it as a plain `*`, as its docs say. Our matcher keeps the older
+    /// reading for now, so these rules stay out of the comparison with
+    /// whatever git the machine has.
+    #[test]
+    fn a_double_star_inside_a_name_keeps_the_older_git_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(".gitignore"), "ab**/*.b\n/a**/a\n").unwrap();
+        for f in ["ab.b", "ab/x.b", "a/a", "ax/a", "a/b/a", "b/a"] {
+            let full = root.join(f);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, "x").unwrap();
+        }
+        for (path, ignored) in [
+            ("ab.b", true),
+            ("ab/x.b", true),
+            ("a/a", true),
+            ("ax/a", true),
+            ("a/b/a", true),
+            ("b/a", false),
+        ] {
+            assert_eq!(decide(root, path), ignored, "{path}");
+        }
     }
 
     #[test]
