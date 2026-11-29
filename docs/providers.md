@@ -192,4 +192,6 @@ The asked name followed by `-` and a date or build number of at least four digit
 A name such as `gpt-4o-mini` does not.
 The `--json` usage line then has a `served` field with the name.
 A plain run prints `reagent: served by <model>` on stderr the first time and each time the name changes.
+The TUI shows it as a dim line under the model name in the Context panel.
+ACP sends `served by <model>` as a `notice` with severity `info` to an editor that advertises notices.
 The name is not written to the session.

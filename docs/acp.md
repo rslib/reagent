@@ -113,6 +113,10 @@ severity `error`, while the prompt itself answers `-32603` with the provider's
 message. A provider that asks to wait longer than a minute, such as a usage limit
 that resets in hours, is not retried: the prompt fails at once with its message.
 
+When a router such as `openrouter/free` serves a reply with another model, an
+editor that advertises notices takes `served by <model>` as a `notice` with
+severity `info`, once for each new name.
+
 A prompt whose text starts with `/<name>` of a command a plugin of the session
 offers runs that command through the worker's command request, with the rest of
 the text as its arguments, and never reaches the model. What the command prints

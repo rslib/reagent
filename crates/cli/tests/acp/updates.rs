@@ -194,6 +194,130 @@ async fn acp_a_notices_client_takes_a_retry_as_a_notice() {
     );
 }
 
+/// Prompts the session once for each of `prompts` and answers the notices it
+/// sent meanwhile.
+async fn notices_of(acp: &mut Acp, session: &str, prompts: usize) -> Vec<Value> {
+    let mut notices = Vec::new();
+    for turn in 0..prompts {
+        let id = acp.prompt(session, &format!("turn {turn}")).await;
+        let answer = acp.answer(id).await;
+        assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+        let lines: Vec<Value> = acp.pending.drain(..).collect();
+        notices.extend(updates_of(&lines, "notice").into_iter().cloned());
+    }
+    notices
+}
+
+/// The titles of `notices`, each of which must be an info notice.
+fn info_titles(notices: &[Value]) -> Vec<&str> {
+    notices
+        .iter()
+        .map(|notice| {
+            assert_eq!(notice["severity"], "info", "{notice}");
+            notice["title"].as_str().expect("a title")
+        })
+        .collect()
+}
+
+/// A reply a router served with another model is an info notice for an editor
+/// that takes notices, once for each new name.
+#[tokio::test]
+async fn acp_a_notices_client_hears_the_served_model_once() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    let provider = script(
+        state.path(),
+        r#"{"replies":[{"text":"r0","served":"z-ai/glm-4.5","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}},{"text":"r1","served":"z-ai/glm-4.5","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}},{"text":"r2","served":"x/other","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}}]}"#,
+    )
+    .await;
+    let mut acp = Acp::start(state.path(), &cwd, &["--provider", &provider]).await;
+    acp.initialize_with(json!({"session": {"notices": {}}}))
+        .await;
+    let session = acp.new_session(&cwd).await;
+
+    let notices = notices_of(&mut acp, &session, 3).await;
+    assert_eq!(
+        info_titles(&notices),
+        ["served by z-ai/glm-4.5", "served by x/other"],
+        "one notice for each new name"
+    );
+}
+
+/// An editor that does not advertise notices hears nothing of the served model.
+#[tokio::test]
+async fn acp_a_client_without_notices_hears_nothing_of_the_served_model() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    let provider = script(
+        state.path(),
+        r#"{"replies":[{"text":"r0","served":"z-ai/glm-4.5","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}},{"text":"r1","served":"z-ai/glm-4.5","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}},{"text":"r2","served":"x/other","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}}]}"#,
+    )
+    .await;
+    let mut acp = Acp::start(state.path(), &cwd, &["--provider", &provider]).await;
+    acp.initialize().await;
+    let session = acp.new_session(&cwd).await;
+
+    let notices = notices_of(&mut acp, &session, 3).await;
+    assert!(notices.is_empty(), "no notice: {notices:?}");
+}
+
+/// A reply the asked model served forgets the served name, so the same name
+/// after it is news again.
+#[tokio::test]
+async fn acp_a_reply_the_asked_model_served_resets_the_served_name() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    let provider = script(
+        state.path(),
+        r#"{"replies":[{"text":"r0","served":"z-ai/glm-4.5","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}},{"text":"r1","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}},{"text":"r2","served":"z-ai/glm-4.5","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}}]}"#,
+    )
+    .await;
+    let mut acp = Acp::start(state.path(), &cwd, &["--provider", &provider]).await;
+    acp.initialize_with(json!({"session": {"notices": {}}}))
+        .await;
+    let session = acp.new_session(&cwd).await;
+
+    let notices = notices_of(&mut acp, &session, 3).await;
+    assert_eq!(
+        info_titles(&notices),
+        ["served by z-ai/glm-4.5", "served by z-ai/glm-4.5"],
+        "{notices:?}"
+    );
+}
+
+/// A change of the model forgets the served name, so the same name after it is
+/// news again.
+#[tokio::test]
+async fn acp_a_model_change_resets_the_served_name() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    let provider = script(
+        state.path(),
+        r#"{"replies":[{"text":"r0","served":"z-ai/glm-4.5","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}},{"text":"r1","served":"z-ai/glm-4.5","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0,"reasoning":0}}]}"#,
+    )
+    .await;
+    let mut acp = Acp::start(state.path(), &cwd, &["--provider", &provider]).await;
+    acp.initialize_with(json!({"session": {"notices": {}}}))
+        .await;
+    let session = acp.new_session(&cwd).await;
+
+    let mut notices = notices_of(&mut acp, &session, 1).await;
+    let set = acp
+        .request(
+            "session/set_config_option",
+            json!({"sessionId": session, "configId": "model", "value": "fake/other-model"}),
+        )
+        .await;
+    let answer = acp.answer(set).await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    notices.extend(notices_of(&mut acp, &session, 1).await);
+    assert_eq!(
+        info_titles(&notices),
+        ["served by z-ai/glm-4.5", "served by z-ai/glm-4.5"],
+        "{notices:?}"
+    );
+}
+
 /// Every chunk of one message names it, so the editor groups them.
 #[tokio::test]
 async fn acp_chunks_carry_the_message_id() {

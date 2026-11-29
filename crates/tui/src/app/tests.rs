@@ -5313,6 +5313,7 @@ fn command_cost_writes_one_line() {
         cached: 0,
         output: 500,
         cost: Some(0.42),
+        served: None,
     });
     app.editor.insert("/cost");
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -5348,6 +5349,7 @@ fn one_rule_per_run_after_three_steps() {
             cached: 0,
             output: 100,
             cost: Some(0.01),
+            served: None,
         });
         app.frame(Frame::TurnEnd);
         assert!(
@@ -5376,6 +5378,7 @@ fn one_rule_per_run_on_a_cancelled_run() {
         cached: 0,
         output: 50,
         cost: Some(0.02),
+        served: None,
     });
     // A run the user cancels stops mid-thought: the worker ends it with its
     // `run_end` and no turn end of its own.
@@ -5735,6 +5738,56 @@ fn cost_of(app: &mut App) -> String {
         .to_owned()
 }
 
+/// A reply a router served with another model shows that model under the
+/// model's name, and a settings frame with another model clears it.
+#[test]
+fn the_served_model_shows_until_the_model_changes() {
+    let mut app = App::new(&Initialized::default(), (160, 40), true);
+    app.frame(Frame::Settings {
+        model: "openrouter/free".into(),
+        context_window: Some(200_000),
+        level: None,
+        mode: None,
+    });
+    app.frame(Frame::Usage {
+        input: 10,
+        cached: 0,
+        output: 2,
+        cost: None,
+        served: Some("z-ai/glm-4.5".into()),
+    });
+    let screen = painted(&mut app);
+    assert!(screen.contains("openrouter/free"), "{screen}");
+    assert!(screen.contains("> z-ai/glm-4.5"), "{screen}");
+    app.frame(Frame::Usage {
+        input: 10,
+        cached: 0,
+        output: 2,
+        cost: None,
+        served: None,
+    });
+    let screen = painted(&mut app);
+    assert!(!screen.contains("z-ai/glm-4.5"), "{screen}");
+    app.frame(Frame::Usage {
+        input: 10,
+        cached: 0,
+        output: 2,
+        cost: None,
+        served: Some("z-ai/glm-4.5".into()),
+    });
+    let screen = painted(&mut app);
+    assert!(screen.contains("> z-ai/glm-4.5"), "{screen}");
+    app.frame(Frame::Settings {
+        model: "anthropic/sonnet".into(),
+        context_window: Some(200_000),
+        level: None,
+        mode: None,
+    });
+    let screen = painted(&mut app);
+    assert!(screen.contains("anthropic/sonnet"), "{screen}");
+    assert!(!screen.contains("z-ai/glm-4.5"), "{screen}");
+}
+
 /// A pick of a model with prices prices the turns after it at its own.
 #[test]
 fn model_sheet_pick_takes_the_new_prices() {
@@ -5750,6 +5803,7 @@ fn model_sheet_pick_takes_the_new_prices() {
         cached: 0,
         output: 0,
         cost: None,
+        served: None,
     });
     assert_eq!(cost_of(&mut app), "$3.00");
 }
@@ -5770,6 +5824,7 @@ fn model_sheet_pick_without_prices_keeps_the_old_ones() {
         cached: 0,
         output: 0,
         cost: None,
+        served: None,
     });
     assert_eq!(cost_of(&mut app), "$15.00");
 }

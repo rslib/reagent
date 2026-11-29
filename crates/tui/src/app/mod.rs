@@ -3621,6 +3621,7 @@ impl App {
                 cached,
                 output,
                 cost,
+                served,
             } => {
                 self.run_tokens = self.run_tokens.saturating_add(input).saturating_add(output);
                 self.tokens = self.tokens.saturating_add(input).saturating_add(output);
@@ -3634,6 +3635,7 @@ impl App {
                     cached,
                     output,
                 });
+                self.panels_update(&Update::Served(served.as_deref()));
             }
             Frame::Unknown => {}
         }

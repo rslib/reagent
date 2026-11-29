@@ -69,6 +69,9 @@ pub enum Update<'a> {
         /// Its context window, in tokens.
         window: u64,
     },
+    /// The model a router served the last reply with, or none when it was the
+    /// model asked for.
+    Served(Option<&'a str>),
     /// The worker started or finished a turn.
     Busy(bool),
     /// The sidebar started or stopped showing the panel.

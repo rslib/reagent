@@ -49,6 +49,9 @@ pub struct ContextPanel {
     title: Text,
     /// The model, a strong line: `-` until a `Model` update.
     model: Text,
+    /// The model a router served the last reply with, as a dim line under the
+    /// model: empty when the model served it or the model changed.
+    served: Text,
     /// The context window of the model, zero until a `Model` update.
     window: u64,
     /// The input tokens of the last request.
@@ -95,6 +98,7 @@ impl ContextPanel {
         ContextPanel {
             title: Text::Static("Context"),
             model: Text::Static(NONE),
+            served: Text::Empty,
             window: 0,
             input: 0,
             cached: 0,
@@ -190,9 +194,28 @@ impl ContextPanel {
         if self.model.as_str() == name && self.window == window {
             return false;
         }
+        if self.model.as_str() != name {
+            self.served = Text::Empty;
+        }
         self.model = Text::Shared(Arc::from(name));
         self.window = window;
         self.build_tokens();
+        true
+    }
+
+    /// Take the model that served the last reply, none when it was the asked one.
+    fn served(&mut self, name: Option<&str>) -> bool {
+        let same = match name {
+            Some(name) => self.served.as_str().strip_prefix("> ") == Some(name),
+            None => self.served.as_str().is_empty(),
+        };
+        if same {
+            return false;
+        }
+        self.served = match name {
+            Some(name) => Text::Shared(Arc::from(format!("> {name}"))),
+            None => Text::Empty,
+        };
         true
     }
 
@@ -316,6 +339,7 @@ impl Panel for ContextPanel {
                 cached,
                 output,
             } => self.usage(input, cached, output),
+            Update::Served(name) => self.served(name),
             Update::Streamed { bytes } => self.streamed(bytes),
             _ => false,
         }
@@ -323,6 +347,9 @@ impl Panel for ContextPanel {
 
     fn draw(&self, size: Size, out: &mut Vec<Component>) {
         out.push(Component::strong(self.model.clone()));
+        if !self.served.as_str().is_empty() {
+            out.push(Component::dim(self.served.clone()));
+        }
         if !self.settings.as_str().is_empty() {
             out.push(Component::dim(self.settings.clone()));
         }
@@ -438,6 +465,22 @@ mod tests {
     /// The tokens row of a panel, as it stands.
     fn tokens_of(panel: &ContextPanel) -> String {
         value_of(&drawn(panel), TOKENS)
+    }
+
+    #[test]
+    fn a_new_window_for_the_same_model_keeps_the_served_name() {
+        let mut panel = window_panel();
+        assert!(panel.update(&Update::Served(Some("z-ai/glm-4.5"))));
+        assert!(panel.update(&Update::Model {
+            name: "a-model",
+            window: 100_000,
+        }));
+        assert_eq!(drawn(&panel).len(), 6, "the served line stays");
+        assert!(panel.update(&Update::Model {
+            name: "b-model",
+            window: 100_000,
+        }));
+        assert_eq!(drawn(&panel).len(), 5, "another model clears it");
     }
 
     #[test]

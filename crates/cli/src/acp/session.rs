@@ -356,6 +356,9 @@ pub(super) struct Session {
     elicits: bool,
     /// The context window of the model, when the run knows it.
     window: Option<u64>,
+    /// The model a router served the last reply with that this session sent a
+    /// notice for, until the model changes.
+    served: Option<String>,
     /// The skills the session found, which its command list offers.
     skills: Vec<Skill>,
     /// The commands the plugins of the session offer, in load order.
@@ -426,6 +429,7 @@ impl Session {
             notices,
             elicits,
             window,
+            served: None,
             skills,
             plugins: Vec::new(),
             assistant: None,
@@ -1164,7 +1168,23 @@ impl Session {
                 cached,
                 output,
                 cost,
+                served,
             } => {
+                if self.notices {
+                    match served {
+                        Some(served) if self.served.as_deref() != Some(&*served) => {
+                            self.send(Change::Notice {
+                                severity: Severity::Info,
+                                title: format!("served by {served}"),
+                                description: None,
+                            })
+                            .await;
+                            self.served = Some(served.into_owned());
+                        }
+                        Some(_) => {}
+                        None => self.served = None,
+                    }
+                }
                 let used = input.saturating_add(cached).saturating_add(output);
                 // The window of the model, or the budget the run keeps the
                 // session under when the model's window is not known.
@@ -1247,6 +1267,9 @@ impl Session {
     /// asked for. A change of this session's own set is already in its answer,
     /// so it sends nothing.
     async fn settings(&mut self, model: &str, level: Option<&str>, mode: Option<&str>) {
+        if self.reported.value(Config::Model) != model {
+            self.served = None;
+        }
         let mut news = self.news(Config::Model, model);
         news |= self.news(Config::Level, level.unwrap_or("off"));
         let mut remoded = false;

@@ -359,6 +359,8 @@ pub(super) struct Cost {
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Severity {
+    /// A fact the editor may show, with nothing wrong.
+    Info,
     /// Something the editor should know, which costs nothing.
     Warning,
     /// Something that failed.

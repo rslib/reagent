@@ -212,6 +212,8 @@ pub enum Frame<'a> {
         output: u64,
         /// What the provider says the request cost in USD, when it says.
         cost: Option<f64>,
+        /// The model a router sent the request to, when it is not the asked one.
+        served: Option<Cow<'a, str>>,
     },
     /// A tool call waits for an answer: the card, and the rules it would save.
     ApprovalRequest {
@@ -932,6 +934,7 @@ fn decode_line(line: Line<'_>) -> Option<Frame<'_>> {
         context_window,
         level,
         mode,
+        served,
         questions,
         commands,
         title,
@@ -995,6 +998,7 @@ fn decode_line(line: Line<'_>) -> Option<Frame<'_>> {
             cached: cache_read.saturating_add(cache_write),
             output: output.map(Output::count).unwrap_or(0),
             cost,
+            served,
         },
         ("approval_request", _) => Frame::ApprovalRequest {
             request: Approval {
@@ -1145,6 +1149,9 @@ struct Params<'a> {
     level: Option<Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "cow")]
     mode: Option<Cow<'a, str>>,
+    /// The model that served a `usage` event, when a router chose it.
+    #[serde(default, borrow, deserialize_with = "cow")]
+    served: Option<Cow<'a, str>>,
     /// The questions a `question_request` names.
     #[serde(borrow, default)]
     questions: Vec<Question<'a>>,
@@ -1818,10 +1825,38 @@ mod tests {
                 cached,
                 output,
                 cost,
+                served,
             }) => {
                 assert_eq!((input, output), (50_000, 1_200));
                 assert_eq!(cached, 0, "a line without cache tokens reads none");
                 assert_eq!(cost, None);
+                assert_eq!(served, None);
+            }
+            other => panic!("expected the usage, got {other:?}"),
+        }
+    }
+
+    /// A usage event names the model a router served the reply with.
+    #[tokio::test]
+    async fn a_usage_event_names_the_served_model() {
+        let fake = Fake::start("sess", 0);
+        let (mut client, _) = Client::connect(&fake.socket, "tok", "probe")
+            .await
+            .expect("connect");
+        fake.event(json!({
+            "type": "usage",
+            "input": 5,
+            "output": 1,
+            "cost": null,
+            "served": "z-ai/glm-4.5",
+        }));
+        let next = timeout(WAIT, client.next_frame())
+            .await
+            .expect("a frame")
+            .expect("the worker stays");
+        match next {
+            Next::Frame(Frame::Usage { served, .. }) => {
+                assert_eq!(served.as_deref(), Some("z-ai/glm-4.5"));
             }
             other => panic!("expected the usage, got {other:?}"),
         }
@@ -2198,9 +2233,11 @@ mod tests {
                 cached,
                 output,
                 cost,
+                served,
             }) => {
                 assert_eq!((input, output, cost), (10, 4, Some(0.5)));
                 assert_eq!(cached, 0);
+                assert_eq!(served, None);
             }
             other => panic!("expected the usage, got {other:?}"),
         }
