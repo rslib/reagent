@@ -2671,6 +2671,7 @@ dependencies = [
  "reagent-config",
  "reagent-oauth",
  "reagent-tools",
+ "reagent-util",
  "reqwest",
  "rquickjs",
  "serde",

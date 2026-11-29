@@ -655,7 +655,11 @@ impl Repo {
     /// Runs one git command in the repository and answers its stdout, with the
     /// identity and the branch a machine's own config would change.
     async fn git(&self, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        for name in reagent_util::git::REPO_ENV {
+            command.env_remove(name);
+        }
+        let output = command
             .current_dir(self.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

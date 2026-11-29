@@ -76,19 +76,27 @@ fn mix_meta(hasher: &mut DefaultHasher, meta: &std::fs::Metadata) {
     mtime.hash(hasher);
 }
 
-async fn git_fingerprint(root: &Path) -> GitState {
-    let top = Command::new("git")
-        // A repo's `core.fsmonitor` names a program git would run, outside
-        // the sandbox; see `git_status_hash`.
+/// A `git` command on the repo at `root`, never one that a hook's variables
+/// name. `git status` runs the program a repo's `core.fsmonitor` names, so a
+/// cloned repo would get code run outside the sandbox.
+fn git_in(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    for name in reagent_util::git::REPO_ENV {
+        command.env_remove(name);
+    }
+    command
         .args(["-c", "core.fsmonitor=false"])
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(root)
-        .args(["rev-parse", "--show-toplevel"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    command
+}
+
+async fn git_fingerprint(root: &Path) -> GitState {
+    let top = git_in(root).args(["rev-parse", "--show-toplevel"]).output();
     let top = tokio::time::timeout(GIT_TIMEOUT, top).await;
     let run = match &top {
         Err(_) => None,
@@ -107,13 +115,7 @@ async fn git_fingerprint(root: &Path) -> GitState {
 }
 
 async fn git_status_hash(root: &Path, top: &[u8]) -> Option<u64> {
-    let run = Command::new("git")
-        // `git status` runs the program a repo's `core.fsmonitor` names, so a
-        // cloned repo would get code run outside the sandbox.
-        .args(["-c", "core.fsmonitor=false"])
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(root)
+    let run = git_in(root)
         .args([
             "status",
             "--porcelain=v1",
@@ -122,9 +124,6 @@ async fn git_status_hash(root: &Path, top: &[u8]) -> Option<u64> {
             "--",
             ".",
         ])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
         .output();
     let output = tokio::time::timeout(GIT_TIMEOUT, run).await.ok()?.ok()?;
     if !output.status.success() {
@@ -212,8 +211,21 @@ fn walk_fingerprint(root: &Path, cap: usize, skip: &Skip, global: Option<&[u8]>)
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_fingerprint_git_drops_the_variables_that_name_a_repo() {
+        let command = git_in(Path::new("."));
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        for name in reagent_util::git::REPO_ENV {
+            assert!(envs.contains(&(std::ffi::OsStr::new(name), None)), "{name}");
+        }
+    }
+
     fn git(dir: &Path, args: &[&str]) -> bool {
-        std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        for name in reagent_util::git::REPO_ENV {
+            command.env_remove(name);
+        }
+        command
             .arg("-C")
             .arg(dir)
             .args(args)

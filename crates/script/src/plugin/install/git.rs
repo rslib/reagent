@@ -415,6 +415,9 @@ fn command(dir: &Path, local: bool) -> Command {
     if local {
         command.arg("-c").arg("protocol.file.allow=always");
     }
+    for name in reagent_util::git::REPO_ENV {
+        command.env_remove(name);
+    }
     command
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -462,6 +465,15 @@ fn last_lines(stderr: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_git_drops_the_variables_that_name_a_repo() {
+        let command = command(Path::new("."), false);
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        for name in reagent_util::git::REPO_ENV {
+            assert!(envs.contains(&(std::ffi::OsStr::new(name), None)), "{name}");
+        }
+    }
 
     #[test]
     fn install_git_parses_a_host_and_a_path() {

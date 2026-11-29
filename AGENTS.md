@@ -49,7 +49,7 @@ A feature that does not move 1 or 2 in a measured run does not ship as a default
 
 | Area | Crate | Contents |
 |---|---|---|
-| Small helpers with no domain types: text cuts, number writing, path normalizing, borrowed JSON reading | `crates/util` (`reagent-util`) | no other reagent crate |
+| Small helpers with no domain types: text cuts, number writing, path normalizing, borrowed JSON reading, the git variables that name a repo | `crates/util` (`reagent-util`) | no other reagent crate |
 | OS sandbox for one process and its children: Seatbelt on macOS, Landlock on Linux | `crates/sandbox` (`reagent-sandbox`) | no other reagent crate |
 | Durable append-only session log: frames, fields, CRC, part writer and reader, recovery, fork pointers, zstd stream, session list. No message types | `crates/store` (`reagent-store`) | no other reagent crate |
 | Client protocol: JSON-RPC message types, the line codec, the discovery folder and the join token. No agent types | `crates/protocol` (`reagent-protocol`) | no other reagent crate |

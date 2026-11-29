@@ -433,6 +433,10 @@ async fn read_text(path: &Path) -> Option<String> {
 /// A `git` command in `cwd`, with its stdin and stderr out of the way.
 fn git(cwd: &Path) -> Command {
     let mut command = Command::new("git");
+    // The probe reads the repo at `cwd`, never one a hook's variables name.
+    for name in reagent_util::git::REPO_ENV {
+        command.env_remove(name);
+    }
     command
         // `core.fsmonitor` names a program git runs on the commands below, so
         // a repo's own config would get code run on every default run.
@@ -582,6 +586,15 @@ fn count_path(path: &[u8], files: &mut [u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probe_git_drops_the_variables_that_name_a_repo() {
+        let command = git(Path::new("."));
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        for name in reagent_util::git::REPO_ENV {
+            assert!(envs.contains(&(std::ffi::OsStr::new(name), None)), "{name}");
+        }
+    }
 
     /// `count` tracked names with `ext`.
     fn source(count: usize, ext: &str) -> Vec<String> {
@@ -753,7 +766,11 @@ mod tests {
 
     /// Runs git in `dir` with the user config out of the way.
     async fn git_run(dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        for name in reagent_util::git::REPO_ENV {
+            command.env_remove(name);
+        }
+        let output = command
             .args(args)
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
