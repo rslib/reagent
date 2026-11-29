@@ -1647,12 +1647,16 @@ impl<'a> Agent<'a> {
         let mut assembler = Assembler::new();
         // How many retries already ran, capped at [`crate::retry::MAX_RETRIES`].
         let mut retries: u32 = 0;
+        // The backoff those retries waited, for the error that ends the turn.
+        let mut waited = std::time::Duration::ZERO;
         // How many empty replies were already requested again.
         let mut empty_retries: u32 = 0;
         let (mut message, broken, repaired) = loop {
             // None when the stream ended cleanly, else the error that stopped it
             // and, on the last allowed attempt, ends the turn.
             let mut stop_error: Option<Error> = None;
+            // The far reset of that error, which the error text names.
+            let mut far: Option<std::time::Duration> = None;
             loop {
                 let outcome = self
                     .consume_stream(history, events, &mut assembler, inbox.as_deref_mut())
@@ -1660,15 +1664,18 @@ impl<'a> Agent<'a> {
                 match outcome {
                     ConsumeOutcome::Cancelled | ConsumeOutcome::Finished => break,
                     ConsumeOutcome::StreamError(error) => {
+                        // Read once: the hint of a body reset reads the clock.
+                        let hint = error.retry_hint();
+                        let wait = hint.flatten();
                         if retries >= crate::retry::MAX_RETRIES
-                            || error.retry_hint().is_none_or(crate::retry::too_far)
+                            || hint.is_none_or(crate::retry::too_far)
                         {
+                            far = wait.filter(|wait| crate::retry::too_far(Some(*wait)));
                             stop_error = Some(error);
                             break;
                         }
                         // A retry resets the partial reply but pushes nothing to
                         // history, so a retry never re-sends a finished message.
-                        let wait = error.retry_hint().flatten();
                         let delay = crate::retry::delay(retries, wait, crate::retry::jitter());
                         let event = Event::Retry {
                             attempt: retries + 1,
@@ -1685,11 +1692,28 @@ impl<'a> Agent<'a> {
                         }
                         assembler = Assembler::new();
                         retries += 1;
+                        waited += delay;
                     }
                 }
             }
             if let Some(error) = stop_error {
-                let text = Text::from(error.to_string());
+                // The run may switch models, so the error names the one that
+                // failed, and the retries say why the turn took so long.
+                let mut text = format!("{error} [{}/{}", self.provider_name, self.model);
+                match retries {
+                    0 => {}
+                    1 => text.push_str(", gave up after 1 retry"),
+                    _ => text.push_str(&format!(", gave up after {retries} retries")),
+                }
+                if retries > 0 {
+                    text.push_str(&format!(" over {} s", waited.as_millis().div_ceil(1000)));
+                }
+                if let Some(wait) = far {
+                    let word = if retries == 0 { ", not retried" } else { "" };
+                    text.push_str(&format!("{word}: the limit resets in {}", span(wait)));
+                }
+                text.push(']');
+                let text = Text::from(text);
                 return if self.tool_choice == ToolChoice::Off {
                     TurnOutcome::NoHandoff(text)
                 } else {
@@ -2881,6 +2905,19 @@ fn mark_recorded(journal: &mut Option<&mut Journal>, len: usize) {
     }
 }
 
+/// A wait as a reader takes it: minutes, rounded up, and hours with minutes
+/// past 90 minutes.
+fn span(wait: std::time::Duration) -> String {
+    let minutes = wait.as_secs().div_ceil(60);
+    if minutes <= 90 {
+        return format!("{minutes} min");
+    }
+    match minutes % 60 {
+        0 => format!("{} h", minutes / 60),
+        rest => format!("{} h {rest} min", minutes / 60),
+    }
+}
+
 /// Whether `message` ended its turn with reasoning and nothing else.
 fn reasoning_only(message: &AssistantMessage) -> bool {
     message.stop_reason == Some(StopReason::EndTurn)
@@ -3780,8 +3817,13 @@ mod tests {
             .count();
         assert_eq!(retries, 10, "ten retries before giving up: {events:?}");
         assert!(
-            events.iter().any(|event| matches!(event, Event::Error(_))),
-            "the turn reports the error"
+            events.iter().any(|event| matches!(
+                event,
+                Event::Error(text) if text.starts_with(
+                    "http error: refused [fake/fake-model, gave up after 10 retries over 1"
+                ) && text.ends_with(" s]")
+            )),
+            "the error names the model and the retries: {events:?}"
         );
         assert_eq!(events.last(), Some(&Event::RunEnd(TurnEndReason::Error)));
     }
@@ -3817,6 +3859,113 @@ mod tests {
             "the error names the reset: {events:?}"
         );
         assert_eq!(events.last(), Some(&Event::RunEnd(TurnEndReason::Error)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daily_cap_in_the_body_is_not_retried() {
+        // OpenRouter's free models name their daily cap only in the body,
+        // with no retry-after header: ten retries would spend two minutes.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_millis() as u64;
+        let reset = now + 3 * 3600 * 1000;
+        let provider = FakeProvider::new(vec![]);
+        provider.push_error(Error::Status {
+            code: 429,
+            body: format!(
+                r#"{{"error":{{"message":"Rate limit exceeded: free-models-per-day","code":429,"metadata":{{"headers":{{"X-RateLimit-Remaining":"0","X-RateLimit-Reset":"{reset}"}}}}}}}}"#
+            ),
+            retry: reagent_ai::Retry::default(),
+        });
+        provider.push_reply(text_reply("done"));
+        let registry = registry();
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut history = vec![Message::user("hello")];
+
+        Agent::new(&provider, &registry, config(), CancellationToken::new())
+            .run(&mut history, None, &tx)
+            .await;
+
+        assert_eq!(provider.seen().len(), 1, "no retry of a far reset");
+        let events = drain(tx, &mut rx);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Error(text) if &**text == "provider status 429: Rate limit exceeded: \
+                    free-models-per-day [fake/fake-model, not retried: the limit resets in 3 h]"
+            )),
+            "the error names the model and the reset: {events:?}"
+        );
+        assert_eq!(events.last(), Some(&Event::RunEnd(TurnEndReason::Error)));
+    }
+
+    /// A 429 body that names an exhausted limit, resetting `in_ms` from now.
+    fn capped(in_ms: u64) -> Error {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_millis() as u64;
+        Error::Status {
+            code: 429,
+            body: format!(
+                r#"{{"error":{{"message":"capped","metadata":{{"headers":{{"X-RateLimit-Remaining":"0","X-RateLimit-Reset":"{}"}}}}}}}}"#,
+                now + in_ms
+            ),
+            retry: reagent_ai::Retry::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_near_reset_in_the_body_is_retried() {
+        let provider = FakeProvider::new(vec![]);
+        provider.push_error(capped(30_000));
+        provider.push_reply(text_reply("done"));
+        let registry = registry();
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut history = vec![Message::user("hello")];
+
+        Agent::new(&provider, &registry, config(), CancellationToken::new())
+            .run(&mut history, None, &tx)
+            .await;
+
+        assert_eq!(provider.seen().len(), 2, "a reset in 30 s is waited for");
+        let events = drain(tx, &mut rx);
+        assert_eq!(events.last(), Some(&Event::RunEnd(TurnEndReason::EndTurn)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_far_reset_after_a_retry_names_both() {
+        let provider = FakeProvider::new(vec![]);
+        provider.push_error(Error::Http("refused".into()));
+        provider.push_error(capped(2 * 3600 * 1000));
+        let registry = registry();
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut history = vec![Message::user("hello")];
+
+        Agent::new(&provider, &registry, config(), CancellationToken::new())
+            .run(&mut history, None, &tx)
+            .await;
+
+        assert_eq!(provider.seen().len(), 2);
+        let events = drain(tx, &mut rx);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Error(text) if &**text == "provider status 429: capped \
+                    [fake/fake-model, gave up after 1 retry over 1 s: the limit resets in 2 h]"
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn span_reads_minutes_then_hours() {
+        use std::time::Duration;
+        assert_eq!(span(Duration::from_secs(61)), "2 min");
+        assert_eq!(span(Duration::from_secs(90 * 60)), "90 min");
+        assert_eq!(span(Duration::from_secs(91 * 60)), "1 h 31 min");
+        assert_eq!(span(Duration::from_secs(24 * 3600)), "24 h");
     }
 
     #[tokio::test(start_paused = true)]
