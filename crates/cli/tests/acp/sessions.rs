@@ -297,10 +297,10 @@ async fn acp_close_cancels_the_prompt_it_holds() {
     assert_eq!(lines[1]["result"], json!({}), "{:?}", lines[1]);
 }
 
-/// `session/delete` removes the folder of a stopped session, and refuses one
-/// whose worker still runs.
+/// `session/delete` closes a session this agent serves and removes its
+/// folder, and refuses one whose worker another agent still holds.
 #[tokio::test]
-async fn acp_delete_removes_a_stopped_session() {
+async fn acp_delete_closes_and_removes_a_served_session() {
     let state = state();
     let cwd = work(state.path()).await;
     let provider = script(state.path(), r#"{"replies":[{"text":"one"}]}"#).await;
@@ -309,23 +309,22 @@ async fn acp_delete_removes_a_stopped_session() {
     let session = acp.new_session(&cwd).await;
     acp.run_prompt(&session, "first task").await;
 
-    let id = acp
+    // An agent that does not serve the session is refused while its worker
+    // runs.
+    let mut other = Acp::start(state.path(), &cwd, &["--provider", provider.as_str()]).await;
+    other.initialize().await;
+    let id = other
         .request("session/delete", json!({"sessionId": session}))
         .await;
-    let answer = acp.answer(id).await;
+    let answer = other.answer(id).await;
     assert_eq!(answer["error"]["code"], -32602, "{answer}");
-
-    let id = acp
-        .request("session/close", json!({"sessionId": session}))
-        .await;
-    acp.answer(id).await;
-    worker_gone(state.path(), &session).await;
 
     let id = acp
         .request("session/delete", json!({"sessionId": session}))
         .await;
     let answer = acp.answer(id).await;
     assert_eq!(answer["result"], json!({}), "{answer}");
+    worker_gone(state.path(), &session).await;
 
     let id = acp
         .request("session/list", json!({"cwd": path(&cwd)}))
@@ -339,6 +338,67 @@ async fn acp_delete_removes_a_stopped_session() {
         .await;
     let answer = acp.answer(id).await;
     assert_eq!(answer["result"], json!({}), "{answer}");
+}
+
+/// A delete of a session whose prompt waits on the editor answers that prompt
+/// `cancelled`, then deletes the session.
+#[tokio::test]
+async fn acp_delete_cancels_the_prompt_it_holds() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    ask_folder(&cwd).await;
+    let provider = script(
+        state.path(),
+        r#"{"replies":[{"calls":[{"name":"bash","arguments":{"command":"echo hi"}}]},{"text":"done"}]}"#,
+    )
+    .await;
+    let mut acp = Acp::start(state.path(), &cwd, &["--provider", provider.as_str()]).await;
+    acp.initialize().await;
+    let session = acp.new_session(&cwd).await;
+
+    let prompt = acp.prompt(&session, "run it").await;
+    acp.until(|line| line["method"] == "session/request_permission")
+        .await;
+    let id = acp
+        .request("session/delete", json!({"sessionId": session}))
+        .await;
+    let lines = acp.until(|line| line["id"].as_u64() == Some(id)).await;
+    let cancelled = lines
+        .iter()
+        .find(|line| line["id"].as_u64() == Some(prompt))
+        .unwrap_or_else(|| panic!("the prompt is answered: {lines:?}"));
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+    let withdrawn = lines
+        .iter()
+        .any(|line| line["method"] == "$/cancel_request");
+    assert!(withdrawn, "the permission request is withdrawn: {lines:?}");
+    assert_eq!(
+        lines.last().map(|line| &line["result"]),
+        Some(&json!({})),
+        "{lines:?}"
+    );
+    worker_gone(state.path(), &session).await;
+}
+
+/// A session made and deleted at once, as an editor's status check does,
+/// is deleted.
+#[tokio::test]
+async fn acp_delete_of_a_new_session_works() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    let provider = script(state.path(), r#"{"replies":[]}"#).await;
+    let mut acp = Acp::start(state.path(), &cwd, &["--provider", provider.as_str()]).await;
+    acp.initialize().await;
+    let session = acp.new_session(&cwd).await;
+    let id = acp
+        .request("session/delete", json!({"sessionId": session}))
+        .await;
+    let answer = acp.answer(id).await;
+    assert_eq!(answer["result"], json!({}), "{answer}");
+    worker_gone(state.path(), &session).await;
 }
 
 /// `$/cancel_request` ends the prompt it names with `cancelled`, and an id that

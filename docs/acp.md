@@ -53,7 +53,7 @@ of `session/new`, and this agent passes each of them to its worker as one
 | `session/resume` | The same as `session/load` without the replay, for an editor that keeps its own copy of the conversation. |
 | `session/list` | Answers the sessions of one folder, or of every folder, newest first. See [Sessions](#sessions). |
 | `session/close` | Ends the task of the session and detaches it, so its worker stops when no client is left. A prompt that waits answers `cancelled` first. |
-| `session/delete` | Removes the folder of one session that no worker serves. |
+| `session/delete` | Closes the session when this agent serves it, then removes its folder. A session another client holds is `-32602`. |
 | `session/set_config_option` | Sets one of the options below and answers every option as it stands after the change. A config id this agent has no option for, or a value outside the options of a select, is `-32602`. |
 | `session/set_mode` | Sets the permission mode and answers `{}`. A mode this agent does not know is `-32602`. |
 | `session/prompt` | Sends the prompt to the session and answers `stopReason` when the run ends. |
@@ -220,8 +220,11 @@ lets go of the worker: a worker with no client left stops after its linger. A
 closed session takes no prompt, which is `-32002`, and a second close of it
 answers the same `{}`.
 
-`session/delete` takes a `sessionId` and answers `{}`. It refuses a session whose
-worker still runs, with `-32602`, so the editor closes it first. It removes the
+`session/delete` takes a `sessionId` and answers `{}`. A session this agent
+serves is closed first, as `session/close` closes it, and an open prompt answers
+`cancelled`. It refuses a session whose worker another client still holds, with
+`-32602`, and that session stays closed for this agent, as after a
+`session/close`. It removes the
 folder of that one session, and only inside the sessions root of the state
 folder: a session folder that is a link, or inside a folder that is a link or
 whose real path is outside the root, is refused with `-32602`. A session that is

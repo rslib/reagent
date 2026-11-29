@@ -264,8 +264,8 @@ pub(super) enum Command {
     Close { id: Value },
     /// Answers the request `id` with every option, unchanged.
     Options { id: Value },
-    /// Ends this task without a line to the editor and leaves the worker, so it
-    /// stops: the settings the editor set go to `done`.
+    /// Ends this task and leaves the worker, so it stops: an open turn stops
+    /// and answers `cancelled`, and the settings the editor set go to `done`.
     Leave { done: oneshot::Sender<Kept> },
     /// Sets again the level and the mode the editor set before the worker
     /// started over, and keeps them as the editor's.
@@ -759,6 +759,14 @@ impl Session {
                 true
             }
             Command::Leave { done } => {
+                // The editor's open requests of the session go with it.
+                self.withdraw(|_| true).await;
+                if let Some(turn) = self.turn.take() {
+                    let _ = client.cancel().await;
+                    self.editor
+                        .respond(turn, json!({"stopReason": "cancelled"}))
+                        .await;
+                }
                 let _ = client.detach().await;
                 let _ = done.send(std::mem::take(&mut self.chosen));
                 false

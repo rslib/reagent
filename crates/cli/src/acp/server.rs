@@ -265,14 +265,19 @@ impl Agent {
             }
             "session/close" => self.close_session(id, params).await,
             "session/delete" => {
-                let served = params
+                // A session this agent serves is closed first, as a
+                // `session/close` would, so an editor that made a session can
+                // delete it at once; one another client holds stays refused.
+                // The wait for its worker runs in the task, not in this loop.
+                let leaving = params
                     .as_ref()
                     .and_then(|params| params["sessionId"].as_str())
-                    .is_some_and(|session| self.sessions.contains_key(session));
+                    .and_then(|session| self.sessions.remove(session))
+                    .map(|served| served.commands);
                 tokio::spawn(Agent::delete_session(
                     self.editor.clone(),
                     self.state.clone(),
-                    served,
+                    leaving,
                     id,
                     params,
                 ));
@@ -1107,11 +1112,12 @@ impl Agent {
         }
     }
 
-    /// Takes `session/delete`: the folder of one session that no worker serves.
+    /// Takes `session/delete`: closes the session when this agent serves it,
+    /// then removes its folder when no worker serves it.
     async fn delete_session(
         editor: Editor,
         state: PathBuf,
-        served: bool,
+        leaving: Option<Sender<Command>>,
         id: Value,
         params: Option<Value>,
     ) {
@@ -1133,13 +1139,17 @@ impl Agent {
                 .await;
             return;
         }
-        // A session a worker still serves is the editor's to close first, so no
-        // delete takes a journal another process writes.
+        // A session a worker still serves after this agent left it is another
+        // client's, so no delete takes a journal another process writes.
+        let stopped = match leaving {
+            Some(commands) => leave(&state, session, commands).await,
+            None => true,
+        };
         let live = discovery::list(&discovery::folder(&state))
             .await
             .into_iter()
             .any(|entry| entry.session == session);
-        if live || served {
+        if live || !stopped {
             editor
                 .fail(
                     id,
@@ -1210,6 +1220,22 @@ impl Agent {
         }
         flags
     }
+}
+
+/// Leaves the worker of `session` through the task of the session on
+/// `commands`, and answers whether the worker stopped: it keeps running while
+/// another client holds the session.
+async fn leave(state: &Path, session: &str, commands: Sender<Command>) -> bool {
+    let pid = discovery::list(&discovery::folder(state))
+        .await
+        .into_iter()
+        .find(|entry| entry.session == session)
+        .map(|entry| entry.pid);
+    let (done, left) = tokio::sync::oneshot::channel();
+    if commands.send(Command::Leave { done }).await.is_ok() {
+        let _ = left.await;
+    }
+    gone(state, session, pid).await.is_ok()
 }
 
 /// The profile `REAGENT_PROFILE` names, when it names one.
