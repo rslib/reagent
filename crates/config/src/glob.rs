@@ -233,13 +233,13 @@ fn glob_any_by(pattern: &[u8], text: &[u8], same: impl Fn(u8, u8) -> bool) -> bo
     let (mut p, mut t) = (0, 0);
     let (mut star, mut mark) = (None, 0);
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || same(pattern[p], text[t])) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
+        if p < pattern.len() && pattern[p] == b'*' {
             star = Some(p);
             mark = t;
             p += 1;
+        } else if p < pattern.len() && (pattern[p] == b'?' || same(pattern[p], text[t])) {
+            p += 1;
+            t += 1;
         } else if let Some(at) = star {
             p = at + 1;
             mark += 1;
@@ -257,6 +257,22 @@ fn glob_any_by(pattern: &[u8], text: &[u8], same: impl Fn(u8, u8) -> bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glob_any_star_matches_a_star_in_the_text() {
+        assert!(glob_any(b"*a", b"*ba"));
+        assert!(glob_any(b"ls *", b"ls * foo"));
+        assert!(glob_any(b"a?c", b"a*c"));
+        assert!(!glob_any(b"a*c", b"a*b"));
+    }
+
+    #[test]
+    fn glob_any_folded_ignores_ascii_case_only() {
+        assert!(glob_any_folded(b"*.llnl.gov", b"CORONA.LLNL.GOV"));
+        assert!(glob_any_folded(b"corona*", b"Corona212"));
+        assert!(!glob_any_folded(b"*.llnl.gov", b"llnl.gov"));
+        assert!(!glob_any(b"corona*", b"Corona212"));
+    }
 
     fn m(pattern: &str, text: &str) -> bool {
         wildmatch(pattern.as_bytes(), text.as_bytes())
