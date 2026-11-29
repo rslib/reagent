@@ -3927,3 +3927,80 @@ async fn plugin_session_permission_of_a_wrong_value_names_it() {
         );
     }
 }
+
+/// Loads a plugin whose `list` tool answers `reagent.jobs()` as JSON.
+async fn jobs_plugin(root: &Path) -> std::sync::Arc<Plugins> {
+    plugin(
+        root,
+        "watch",
+        manifest(),
+        &[(
+            "index.js",
+            r#"
+export default function (reagent) {
+  reagent.registerTool({ name: "list", run() { return JSON.stringify(reagent.jobs()); } });
+}
+"#,
+        )],
+    )
+    .await;
+    loaded(root).await
+}
+
+/// What `reagent.jobs()` answers now.
+async fn listed(plugins: &Plugins) -> serde_json::Value {
+    let out = run(plugins, "list", "{}").await;
+    assert!(!out.is_error, "{}", out.content);
+    serde_json::from_str(&out.content).unwrap()
+}
+
+#[tokio::test]
+async fn jobs_is_empty_with_no_job_table_or_no_job() {
+    let root = temp_root();
+    let plugins = jobs_plugin(root.path()).await;
+    assert_eq!(listed(&plugins).await, json!([]));
+    let table = std::sync::Arc::new(reagent_tools::job::JobTable::new());
+    plugins.serving_jobs(&table);
+    assert_eq!(listed(&plugins).await, json!([]));
+}
+
+#[tokio::test]
+async fn jobs_lists_a_running_job_and_a_finished_one() {
+    let root = temp_root();
+    let work = tempfile::tempdir().unwrap();
+    let plugins = jobs_plugin(root.path()).await;
+    let table = std::sync::Arc::new(reagent_tools::job::JobTable::new());
+    plugins.serving_jobs(&table);
+    let bash = reagent_tools::bash::Bash::new(work.path()).with_jobs(std::sync::Arc::clone(&table));
+    for command in ["sleep 60", "echo done; exit 3"] {
+        let args = json!({ "command": command, "background": true }).to_string();
+        let started = bash.run(&args, &CancellationToken::new()).await;
+        assert!(!started.is_error, "{}", started.content);
+    }
+    let begun = Instant::now();
+    while table.snapshot()[1].running && begun.elapsed() < WAIT {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let jobs = listed(&plugins).await;
+    let views = table.snapshot();
+    assert_eq!(jobs.as_array().map(Vec::len), Some(2), "{jobs}");
+    let running = &jobs[0];
+    assert_eq!(running["id"], json!(1));
+    assert_eq!(running["command"], json!("sleep 60"));
+    assert_eq!(running["running"], json!(true));
+    assert_eq!(running["exit"], json!(null));
+    assert_eq!(running["lastOutputMs"], json!(null));
+    assert_eq!(running["startedMs"], json!(views[0].started_ms));
+    let finished = &jobs[1];
+    assert_eq!(finished["id"], json!(2));
+    assert_eq!(finished["running"], json!(false));
+    assert_eq!(finished["exit"], json!("exit code 3"));
+    assert_eq!(finished["lastOutputMs"], json!(views[1].last_output_ms));
+    assert!(finished["lastOutputMs"].is_u64(), "{finished}");
+    let output = views[1].output.as_ref().expect("no spill path");
+    assert_eq!(finished["output"], json!(output.to_string_lossy()));
+    table.stop_all().await;
+    drop(bash);
+    drop(table);
+    assert_eq!(listed(&plugins).await, json!([]));
+}

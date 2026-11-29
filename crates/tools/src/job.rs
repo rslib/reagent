@@ -4,9 +4,10 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::os::unix::process::ExitStatusExt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex_lite::Regex;
 use serde::Deserialize;
@@ -50,6 +51,10 @@ pub struct JobTable {
     changed: Arc<Notify>,
     /// The id of the last job a result showed before the cap cut the rest.
     after: AtomicU32,
+    /// Whether the pumps read the clock at each chunk, for the last output
+    /// time a snapshot shows. Shared with every job, so it holds for the jobs
+    /// that already run too.
+    timed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for JobTable {
@@ -84,11 +89,30 @@ impl JobTable {
         running(&self.lock()) >= MAX_LIVE
     }
 
+    /// Makes every job note when its last output came, which a snapshot
+    /// shows as `last_output_ms`. Until a caller asks for it, no pump reads
+    /// the clock.
+    pub fn time_output(&self) {
+        self.timed.store(true, Ordering::Relaxed);
+    }
+
+    /// Every job, in id order, as it stands now.
+    ///
+    /// The table lock is held only to copy the list, and each job's state
+    /// lock only to read that job, so a caller on another thread never holds
+    /// up the pump for more than one job.
+    pub fn snapshot(&self) -> Vec<JobView> {
+        let jobs: Vec<Arc<Job>> = self.lock().to_vec();
+        jobs.iter().map(|job| job.view()).collect()
+    }
+
     /// Takes over a started child: a pump task reads its output into the
     /// job's spill file and ring, and the table owns its process group.
-    /// `early` is output the start already read.
+    /// `command` is what the shell runs, and `early` is output the start
+    /// already read.
     pub(crate) async fn start(
         &self,
+        command: &str,
         child: Child,
         group: GroupGuard,
         pid: u32,
@@ -104,6 +128,7 @@ impl JobTable {
             (Spill::Failed(error), None) => format!("not saved ({error})"),
             (_, None) => "not saved".into(),
         };
+        let path = spill.path().map(PathBuf::from);
         let job = {
             let mut jobs = self.lock();
             if running(&jobs) >= MAX_LIVE {
@@ -111,7 +136,11 @@ impl JobTable {
             }
             let job = Arc::new(Job {
                 id: jobs.len() as u32 + 1,
+                command: command.into(),
                 started: Instant::now(),
+                started_ms: wall_ms(),
+                timed: Arc::clone(&self.timed),
+                path,
                 group,
                 state: Mutex::new(State::default()),
                 spill: tokio::sync::Mutex::new(spill),
@@ -237,10 +266,55 @@ pub(crate) fn full_text() -> String {
     format!("{MAX_LIVE} jobs run already, the most at once; wait for one or kill one with job")
 }
 
+/// Milliseconds since the Unix epoch.
+// A copy of reagent_store::paths::now_ms, since store may depend on no other reagent crate.
+fn wall_ms() -> u64 {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The wall clock at `at`, from the wall clock `started_ms` read at
+/// `started`: the monotonic time between them added to it, so a wall clock
+/// that moves after the start does not move `at`.
+fn wall_at(started_ms: u64, started: Instant, at: Instant) -> u64 {
+    let ms = u64::try_from(at.duration_since(started).as_millis()).unwrap_or(u64::MAX);
+    started_ms.saturating_add(ms)
+}
+
+/// One job as [`JobTable::snapshot`] read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobView {
+    /// The id the `job` tool takes.
+    pub id: u32,
+    /// The command the shell runs.
+    pub command: String,
+    /// Whether the job still runs.
+    pub running: bool,
+    /// How it ended, as a `job` result says it, such as `exit code 3`;
+    /// `None` while it runs.
+    pub exit: Option<String>,
+    /// When it started, in milliseconds since the Unix epoch.
+    pub started_ms: u64,
+    /// When its last output came, in milliseconds since the Unix epoch;
+    /// `None` before its first byte.
+    pub last_output_ms: Option<u64>,
+    /// The spill file its start result named, `None` when none opened.
+    pub output: Option<PathBuf>,
+}
+
 /// One job: its process group, its output and how it ended.
 struct Job {
     id: u32,
+    command: Box<str>,
     started: Instant,
+    /// The wall clock at `started`, from which a view dates the last output.
+    started_ms: u64,
+    /// The spill file the start opened.
+    path: Option<PathBuf>,
+    /// The table's flag: whether [`Job::take`] notes the time of a chunk.
+    timed: Arc<AtomicBool>,
     /// Shared by the pump, a kill and the table's drop.
     group: GroupGuard,
     state: Mutex<State>,
@@ -256,6 +330,8 @@ struct State {
     total: u64,
     /// Output bytes the earlier `job` results covered.
     shown: u64,
+    /// When the last chunk of output came.
+    last: Option<Instant>,
     end: Option<End>,
     end_shown: bool,
     stop: Option<Stop>,
@@ -384,8 +460,37 @@ impl Job {
 
     /// Takes one chunk of output into the ring and the `until` match.
     fn take(&self, chunk: &[u8], changed: &Notify) {
-        if self.lock().take(chunk) {
+        // The clock is read before the lock, so the pump holds it no longer.
+        let now = (!chunk.is_empty() && self.timed.load(Ordering::Relaxed)).then(Instant::now);
+        let mut state = self.lock();
+        if now.is_some() {
+            state.last = now;
+        }
+        let matched = state.take(chunk);
+        drop(state);
+        if matched {
             changed.notify_waiters();
+        }
+    }
+
+    /// The job as it stands now, read under its state lock.
+    fn view(&self) -> JobView {
+        let state = self.lock();
+        let exit = state.end.as_ref().map(|end| {
+            let mut text = String::new();
+            end_text(&end.outcome, state.stop, &mut text);
+            text
+        });
+        JobView {
+            id: self.id,
+            command: self.command.to_string(),
+            running: state.end.is_none(),
+            exit,
+            started_ms: self.started_ms,
+            last_output_ms: state
+                .last
+                .map(|at| wall_at(self.started_ms, self.started, at)),
+            output: self.path.clone(),
         }
     }
 
@@ -1977,6 +2082,69 @@ mod tests {
             "{}",
             output.content
         );
+    }
+
+    #[tokio::test]
+    async fn job_snapshot_of_an_empty_table_is_empty() {
+        assert!(JobTable::new().snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn job_snapshot_shows_a_running_job_and_its_last_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        session.table.time_output();
+        let started = session.start("echo hi; sleep 60").await;
+        let job = Arc::clone(&session.table.lock()[0]);
+        printed(&job, 3).await;
+        let views = session.table.snapshot();
+        assert_eq!(views.len(), 1, "{views:?}");
+        let view = &views[0];
+        assert_eq!(view.id, 1);
+        assert_eq!(view.command, "echo hi; sleep 60");
+        assert!(view.running, "{view:?}");
+        assert_eq!(view.exit, None);
+        let last = view.last_output_ms.expect("no last output");
+        assert!(last >= view.started_ms, "{view:?}");
+        assert_eq!(view.output, Some(spill_path_of(&started)));
+        session.table.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn job_snapshot_reads_no_clock_until_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        session.start("echo hi; sleep 0.3; echo hi; sleep 60").await;
+        let job = Arc::clone(&session.table.lock()[0]);
+        printed(&job, 3).await;
+        assert_eq!(session.table.snapshot()[0].last_output_ms, None);
+        // Timing asked for later holds for a job that already runs.
+        session.table.time_output();
+        printed(&job, 6).await;
+        assert!(session.table.snapshot()[0].last_output_ms.is_some());
+        session.table.stop_all().await;
+    }
+
+    #[test]
+    fn job_wall_at_adds_the_monotonic_time_since_the_start() {
+        let started = Instant::now();
+        assert_eq!(wall_at(1_000, started, started), 1_000);
+        let at = started + Duration::from_millis(1_500);
+        assert_eq!(wall_at(1_000, started, at), 2_500);
+        assert_eq!(wall_at(u64::MAX - 1, started, at), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn job_snapshot_shows_a_finished_job_with_its_exit_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        session.start("exit 3").await;
+        session.wait(serde_json::json!({ "id": 1 })).await;
+        let views = session.table.snapshot();
+        let view = &views[0];
+        assert!(!view.running, "{view:?}");
+        assert_eq!(view.exit.as_deref(), Some("exit code 3"));
+        assert_eq!(view.last_output_ms, None, "{view:?}");
     }
 
     #[test]

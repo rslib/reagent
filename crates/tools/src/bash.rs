@@ -400,7 +400,7 @@ impl Bash {
                 }
             }
         };
-        match jobs.start(child, group, pid, early, life_ms).await {
+        match jobs.start(command, child, group, pid, early, life_ms).await {
             Ok(text) => {
                 let mut fields = serde_json::Map::new();
                 fields.insert("exit_code".into(), serde_json::Value::Null);

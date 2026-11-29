@@ -7,10 +7,11 @@ use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use reagent_tools::job::JobTable;
 use rquickjs::function::{Opt, Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
@@ -494,6 +495,9 @@ pub(crate) struct Served {
     folder: PathBuf,
     /// The session id, which a run that keeps none leaves empty.
     session: Option<String>,
+    /// The session's jobs, which `reagent.jobs` lists. Weak, so the plugin
+    /// thread never keeps a table, and the jobs it kills on drop, alive.
+    jobs: Weak<JobTable>,
 }
 
 impl Served {
@@ -505,6 +509,16 @@ impl Served {
         if self.session.as_deref() != session {
             self.session = session.map(ToOwned::to_owned);
         }
+    }
+
+    /// Names the jobs of the run's session.
+    pub(crate) fn watch_jobs(&mut self, jobs: &Arc<JobTable>) {
+        self.jobs = Arc::downgrade(jobs);
+    }
+
+    /// The jobs of the run's session, while the run still holds them.
+    pub(crate) fn jobs(&self) -> Option<Arc<JobTable>> {
+        self.jobs.upgrade()
     }
 }
 
@@ -1790,6 +1804,7 @@ async fn load_one(
         sealed: shared.sealed,
         index,
         watched: Rc::clone(&engine.sessions),
+        served: Arc::clone(&shared.served),
     };
     watched(
         ctx,

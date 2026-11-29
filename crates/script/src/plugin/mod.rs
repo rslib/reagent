@@ -728,6 +728,16 @@ impl Plugins {
         }
     }
 
+    /// Names the jobs of the run's session, which `reagent.jobs` lists, and
+    /// has their pumps note the time of each output. The plugins keep no
+    /// hold on the table: once the run drops it, the list is empty.
+    pub fn serving_jobs(&self, jobs: &Arc<reagent_tools::job::JobTable>) {
+        jobs.time_output();
+        if let Ok(mut served) = self.served.lock() {
+            served.watch_jobs(jobs);
+        }
+    }
+
     /// The manifest names of the plugins that loaded, in load order.
     pub fn names(&self) -> &[String] {
         &self.names

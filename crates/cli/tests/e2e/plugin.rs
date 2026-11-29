@@ -2156,3 +2156,64 @@ async fn require_plugin_stops_the_run_with_no_plugins_folder() {
         "{stderr}"
     );
 }
+
+/// A plugin whose `jobs` tool answers `reagent.jobs()` as JSON.
+const JOBS: &str = r#"
+export default function (reagent) {
+  reagent.registerTool({
+    name: "jobs",
+    description: "Lists the background jobs.",
+    run: () => JSON.stringify(reagent.jobs()),
+  });
+}
+"#;
+
+/// A run hands its job table to the plugins: a plugin lists the job that
+/// `bash` started, with its command, its end and its output file.
+#[tokio::test]
+async fn a_plugin_lists_the_jobs_of_the_run() {
+    let home = Home::new();
+    home.plugin("lister", JOBS).await;
+    let fake = home
+        .script(
+            r#"{"replies": [
+              {"text": "starting", "calls": [{"name": "bash", "arguments": {"command": "echo hi; exit 3", "background": true}}]},
+              {"text": "waiting", "calls": [{"name": "job", "arguments": {"id": 1, "wait_s": 30}}]},
+              {"text": "listing", "calls": [{"name": "jobs", "arguments": {}}]},
+              {"text": "done"}
+            ]}"#,
+        )
+        .await;
+    let output = home
+        .run(&[
+            "--json",
+            "--no-serve",
+            "--provider",
+            &fake,
+            "--tools",
+            "+job",
+            "-p",
+            "list the jobs",
+        ])
+        .await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let results = home.tool_results(&session(&lines(&output))).await;
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(
+        results[1].starts_with("job 1: exit code 3"),
+        "{}",
+        results[1]
+    );
+    let listed: Value = serde_json::from_str(&results[2]).expect("the list is JSON");
+    let jobs = listed.as_array().expect("an array");
+    assert_eq!(jobs.len(), 1, "{listed}");
+    let job = &jobs[0];
+    assert_eq!(job["id"], 1, "{job}");
+    assert_eq!(job["command"], "echo hi; exit 3", "{job}");
+    assert_eq!(job["running"], false, "{job}");
+    assert_eq!(job["exit"], "exit code 3", "{job}");
+    assert!(job["startedMs"].is_u64(), "{job}");
+    assert!(job["lastOutputMs"].is_u64(), "{job}");
+    let path = job["output"].as_str().expect("an output path");
+    assert!(path.contains("reagent-spill"), "{job}");
+}

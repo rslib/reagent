@@ -201,6 +201,8 @@ pub(crate) struct Host {
     /// The listeners of the sessions this plugin started, over the list the
     /// instance fires them from.
     pub watched: Rc<RefCell<Watched>>,
+    /// The run the plugin thread serves, whose jobs `reagent.jobs` lists.
+    pub served: Arc<Mutex<runtime::Served>>,
 }
 
 /// Builds the `reagent` object for the plugin `name` at `version`, whose
@@ -466,6 +468,11 @@ pub(crate) fn reagent<'js>(
         }
     })?;
     reagent.set("send", send)?;
+    let jobs = Function::new(ctx.clone(), {
+        let served = Arc::clone(&host.served);
+        move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> { from_json(&ctx, &job_list(&served)) }
+    })?;
+    reagent.set("jobs", jobs)?;
     let plugin = Object::new(ctx.clone())?;
     plugin.set("name", name)?;
     plugin.set("version", version)?;
@@ -480,6 +487,34 @@ pub(crate) fn reagent<'js>(
         reagent.set("sessions", sessions(ctx, name, host)?)?;
     }
     Ok(reagent.into_value())
+}
+
+/// What `reagent.jobs` answers: every job of the run's session, in id order,
+/// and an empty list for a run with no jobs.
+///
+/// The served lock is held only to reach the table, and the snapshot holds
+/// the table's locks only while it copies; no lock is held while the JS
+/// value is built.
+fn job_list(served: &Mutex<runtime::Served>) -> JsonValue {
+    let table = match served.lock() {
+        Ok(served) => served.jobs(),
+        Err(broken) => broken.into_inner().jobs(),
+    };
+    let views = table.map(|table| table.snapshot()).unwrap_or_default();
+    views
+        .into_iter()
+        .map(|view| {
+            serde_json::json!({
+                "id": view.id,
+                "command": view.command,
+                "running": view.running,
+                "exit": view.exit,
+                "startedMs": view.started_ms,
+                "lastOutputMs": view.last_output_ms,
+                "output": view.output.map(|path| path.to_string_lossy().into_owned()),
+            })
+        })
+        .collect()
 }
 
 /// The `reagent.gateway` object a gateway plugin gets, and no other plugin.

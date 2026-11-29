@@ -243,6 +243,40 @@ A value that is not one of the above throws at `reagent.hook`.
 Each layer has its own limit, and a chain of layers is bounded by the sum of them: no layer is cut short by the limit of another.
 A layer may wait on a promise for its whole `timeoutMs`, for example while it asks a coordinator. Each piece of its JS that runs without a pause still stops after 5 s, as every plugin call does. The plugin thread serves one call at a time, so a long wait also delays the plugin's other hooks and events.
 
+## The job list
+
+`reagent.jobs()` lists the background jobs of the run's session: the jobs that `bash` started with `background`.
+It answers an array at once, with no promise, and it needs no permission: it shows the commands and the output files that a `tool.result` layer already sees.
+It only reads the list. A plugin cannot kill a job or wait on one with it.
+
+```js
+export default function (reagent) {
+  reagent.hook("turn.end", () => {
+    const quiet = Date.now() - 30 * 60 * 1000;
+    for (const job of reagent.jobs()) {
+      if (job.running && (job.lastOutputMs ?? job.startedMs) < quiet) {
+        reagent.send(`job ${job.id} printed nothing for 30 minutes`);
+      }
+    }
+  });
+}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `id` | number | the id the `job` tool takes, 1 for the first job |
+| `command` | string | the command the shell runs |
+| `running` | boolean | whether the job still runs |
+| `exit` | string or null | how the job ended, as a `job` result says it, such as `exit code 3`, `killed` or `stopped at run end`; null while it runs |
+| `startedMs` | number | when the job started, in milliseconds since the Unix epoch |
+| `lastOutputMs` | number or null | when the job last wrote output, in milliseconds since the Unix epoch; null before its first byte |
+| `output` | string or null | the path of the output file that the start result named; null when no file opened |
+
+The jobs are in id order, and a job that ended stays in the list.
+The output file can hold only a part of the output: it stops at 64 MiB, and it stops when a write to it fails.
+The list shows the end of a job once the run has read all its output, before the model calls `job` on it.
+A run that does not offer the `job` tool has no jobs, and the list is empty.
+
 ## The config folder
 
 `reagent.plugin.configDir` is the config folder of reagent: `$XDG_CONFIG_HOME/reagent`, or `~/.config/reagent` when `XDG_CONFIG_HOME` is not set.

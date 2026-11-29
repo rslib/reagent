@@ -932,6 +932,9 @@ pub async fn run(mut args: Args) -> ExitCode {
         // The folder and the session every hook payload names: the plugins hear
         // them before the first call runs.
         plugins.serving(&cwd, report.session.as_deref());
+        if let Some(jobs) = &jobs {
+            plugins.serving_jobs(jobs);
+        }
         agent = agent.with_event_hook(Arc::new(PluginEvents {
             plugins: Arc::clone(plugins),
             session: report.session.clone(),
