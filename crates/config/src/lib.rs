@@ -75,6 +75,19 @@ pub struct Settings {
     /// The `[gateway]` table. Only the global file and a profile may hold it.
     #[serde(default)]
     pub gateway: Gateway,
+    /// The `[acp]` table. Only the global file and a profile may hold it.
+    #[serde(default)]
+    pub acp: Acp,
+}
+
+/// The `[acp]` table: what `reagent acp` offers its client. Only the global
+/// file and a profile may hold it.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Acp {
+    /// The providers whose models the client sees, in this order; every
+    /// provider that can sign in when unset.
+    pub providers: Option<Vec<String>>,
 }
 
 /// The `[sandbox]` table: how bash commands are fenced in.
@@ -630,6 +643,12 @@ fn load_file(path: Option<&Path>, repo: bool) -> Result<Option<Layer>, String> {
             path.display()
         ));
     }
+    if repo && settings.acp != Acp::default() {
+        return Err(format!(
+            "{}: acp may be set only in the global config",
+            path.display()
+        ));
+    }
     if repo && settings.gateway != Gateway::default() {
         return Err(format!(
             "{}: gateway may be set only in the global config",
@@ -876,6 +895,7 @@ fn apply(merged: &mut Settings, settings: &Settings, profile: bool) {
     } else if merged.providers.is_empty() {
         merged.providers = settings.providers.clone();
     }
+    over(&mut merged.acp.providers, &settings.acp.providers);
     if profile {
         over(&mut merged.gateway.deadline, &settings.gateway.deadline);
     } else if merged.gateway == Gateway::default() {
@@ -1047,6 +1067,35 @@ mod tests {
         assert_eq!(
             merged.gateway.deadline(),
             Ok(Some(Duration::from_secs(7_200)))
+        );
+    }
+
+    #[test]
+    fn acp_providers_of_a_profile_win_over_the_global_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let global = write(dir.path(), "g.toml", "[acp]\nproviders = [\"a\", \"b\"]\n");
+        let profile = write(dir.path(), "p.toml", "[acp]\nproviders = [\"c\"]\n");
+        let layers = |profile| Layers {
+            global: load_file(Some(&global), false).expect("loads"),
+            profile,
+            repo: None,
+            saved: None,
+            session: None,
+        };
+        let merged = merge_all(&layers(None));
+        assert_eq!(merged.acp.providers, Some(vec!["a".into(), "b".into()]));
+        let merged = merge_all(&layers(load_file(Some(&profile), false).expect("loads")));
+        assert_eq!(merged.acp.providers, Some(vec!["c".into()]));
+    }
+
+    #[test]
+    fn acp_providers_in_a_repo_file_are_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = write(dir.path(), "r.toml", "[acp]\nproviders = [\"a\"]\n");
+        let error = load_file(Some(&repo), true).expect_err("a repo file may not set acp");
+        assert!(
+            error.contains("acp may be set only in the global config"),
+            "{error}"
         );
     }
 
