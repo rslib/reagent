@@ -179,6 +179,16 @@ fn opened(state: &Path, cwd: &Path, entry: &discovery::Entry) -> Opened {
 
 /// The models of one folder's config, read in one blocking job.
 pub(crate) fn models_of(cwd: &Path, profile: Option<&str>, state: &Path) -> Models {
+    listed(cwd, profile, state, false)
+}
+
+/// [`models_of`] for an ACP client: only the providers `[acp] providers`
+/// names, in that order, when the config sets it.
+pub(crate) fn acp_models_of(cwd: &Path, profile: Option<&str>, state: &Path) -> Models {
+    listed(cwd, profile, state, true)
+}
+
+fn listed(cwd: &Path, profile: Option<&str>, state: &Path, acp: bool) -> Models {
     let Ok(layers) = reagent_config::load_for(cwd, profile) else {
         return Models::default();
     };
@@ -196,7 +206,29 @@ pub(crate) fn models_of(cwd: &Path, profile: Option<&str>, state: &Path) -> Mode
         logins: &logins,
         keys: &keys,
     };
-    models_in(&settings, &saved, &set, cache.as_deref(), Some(&folder))
+    let mut models = models_in(&settings, &saved, &set, cache.as_deref(), Some(&folder));
+    if acp && let Some(names) = &settings.acp.providers {
+        only(&mut models, names);
+    }
+    models
+}
+
+/// Keeps the providers `names` lists, in its order, and the recent models of
+/// those providers. A name that no listed provider has is left out.
+fn only(models: &mut Models, names: &[String]) {
+    let mut providers = std::mem::take(&mut models.providers);
+    models.providers = names
+        .iter()
+        .filter_map(|name| {
+            let at = providers.iter().position(|one| *one.name == **name)?;
+            Some(providers.swap_remove(at))
+        })
+        .collect();
+    let kept = &models.providers;
+    models.recent.retain(|id| {
+        id.split_once('/')
+            .is_some_and(|(provider, _)| kept.iter().any(|one| *one.name == *provider))
+    });
 }
 
 /// What the sheet lists: each provider `settings` names that can sign in, then
@@ -399,6 +431,30 @@ mod tests {
             },
         )
         .expect("writes the cache");
+    }
+
+    #[test]
+    fn models_only_keeps_the_named_providers_in_order() {
+        let provider = |name: &str| Provider {
+            name: Arc::from(name),
+            note: Arc::from("key"),
+            models: Vec::new(),
+        };
+        let mut models = Models {
+            recent: vec![
+                Arc::from("a/one"),
+                Arc::from("c/two"),
+                Arc::from("b/three"),
+                Arc::from("gone/four"),
+            ],
+            providers: vec![provider("a"), provider("b"), provider("c")],
+        };
+        let names = ["c", "gone", "a", "c"].map(String::from);
+        only(&mut models, &names);
+        let names: Vec<&str> = models.providers.iter().map(|one| &*one.name).collect();
+        assert_eq!(names, ["c", "a"]);
+        let recent: Vec<&str> = models.recent.iter().map(|id| &**id).collect();
+        assert_eq!(recent, ["a/one", "c/two"]);
     }
 
     /// A provider whose only key is in `auth.toml` is listed, and that key

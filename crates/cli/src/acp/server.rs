@@ -631,7 +631,7 @@ impl Agent {
         let state = self.state.clone();
         let profile = profile_of(&self.words);
         let listed = tokio::task::spawn_blocking(move || {
-            crate::tui_host::models_of(&cwd, profile.as_deref(), &state)
+            crate::tui_host::acp_models_of(&cwd, profile.as_deref(), &state)
         })
         .await
         .unwrap_or_default();
