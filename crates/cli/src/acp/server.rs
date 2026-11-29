@@ -29,6 +29,9 @@ use super::message;
 use super::session;
 use super::session::Command;
 use super::session::Config;
+use super::session::Kept;
+use super::session::NO_PROFILE;
+use super::session::Profiles;
 use super::session::Session;
 
 /// How many requests of the agent one session holds before it reads the next.
@@ -36,6 +39,12 @@ const QUEUE: usize = 16;
 
 /// How long the lines still queued get to reach stdout when the editor goes.
 const LEAVE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a profile change waits for the worker it leaves to stop.
+const GONE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often that wait looks again.
+const GONE_STEP: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The protocol version this agent speaks, which is the only one it speaks.
 const VERSION: u32 = 1;
@@ -102,6 +111,29 @@ struct Served {
     commands: Sender<Command>,
     /// The folder the session runs in.
     cwd: PathBuf,
+    /// The MCP servers the editor gave the session, which a restart gives the
+    /// next worker.
+    mcp: Vec<Value>,
+    /// The profile option of the session.
+    profiles: Option<Profiles>,
+    /// Whether the editor sent a prompt, after which the profile is fixed.
+    prompted: bool,
+}
+
+/// How a session is joined: the MCP servers of its worker, the profile it
+/// runs, and the settings to set again after a restart.
+struct Setup {
+    /// The MCP servers the editor gave the session.
+    mcp: Vec<Value>,
+    /// The profile the worker runs, or nothing for the agent's own.
+    profile: Option<String>,
+    /// The settings the editor set before the worker started over.
+    kept: Option<Kept>,
+    /// Whether the join answers the request when it works.
+    answer: bool,
+    /// Whether the join answers the request when it fails, which a restart
+    /// answers itself.
+    fail: bool,
 }
 
 impl Agent {
@@ -392,8 +424,17 @@ impl Agent {
             &cwd,
             &new.mcp_servers,
         );
+        let setup = Setup {
+            mcp: new.mcp_servers,
+            profile: None,
+            kept: None,
+            answer: true,
+            fail: true,
+        };
         match crate::tui::start_worker(&self.state, flags).await {
-            Ok(entry) => self.join(id, entry, &cwd, true, false).await,
+            Ok(entry) => {
+                self.join(id, entry, &cwd, true, false, setup).await;
+            }
             Err(error) => self.editor.fail(id, -32603, &error, None).await,
         }
     }
@@ -431,6 +472,16 @@ impl Agent {
             .await
             .into_iter()
             .find(|entry| entry.session == load.session_id);
+        // A session the profile option moved to another profile keeps it,
+        // while that profile is still there.
+        let stored = match stored_profile(&self.state, &cwd, &load.session_id).await {
+            Some(name) => tokio::task::spawn_blocking(reagent_config::profiles)
+                .await
+                .unwrap_or_default()
+                .contains(&name)
+                .then_some(name),
+            None => None,
+        };
         let entry = match live {
             Some(entry) => entry,
             None => {
@@ -448,7 +499,8 @@ impl Agent {
                         .await;
                     return;
                 }
-                let words = crate::tui::resume_flags(self.words.iter().cloned(), &load.session_id);
+                let words = self.words_for(stored.as_deref());
+                let words = crate::tui::resume_flags(words, &load.session_id);
                 let flags = self.flags(words, &cwd, &load.mcp_servers);
                 match crate::tui::start_worker(&self.state, flags).await {
                     Ok(entry) => entry,
@@ -459,7 +511,14 @@ impl Agent {
                 }
             }
         };
-        self.join(id, entry, &cwd, false, replay).await;
+        let setup = Setup {
+            mcp: load.mcp_servers,
+            profile: stored,
+            kept: None,
+            answer: true,
+            fail: true,
+        };
+        self.join(id, entry, &cwd, false, replay, setup).await;
     }
 
     /// Sends the prompt of a session to its task, which answers it when the run
@@ -518,6 +577,9 @@ impl Agent {
                 .await;
             return;
         }
+        if let Some(served) = self.sessions.get_mut(&prompt.session_id) {
+            served.prompted = true;
+        }
         // The prompt is the one request of the editor a cancel can take.
         if let Some(key) = key_of(&id) {
             self.editor.mark_prompt(&key, &prompt.session_id);
@@ -534,29 +596,37 @@ impl Agent {
         cwd: &Path,
         new: bool,
         replay: bool,
-    ) {
+        setup: Setup,
+    ) -> bool {
         let name = format!("acp:{}", self.name);
         let (mut client, init) = match Client::connect(&entry.socket, &entry.token, &name).await {
             Ok(pair) => pair,
             Err(error) => {
                 self.editor
-                    .fail(
+                    .fail_if(
+                        setup.fail,
                         id,
                         -32603,
                         &format!("could not join the worker: {error}"),
                         None,
                     )
                     .await;
-                return;
+                return false;
             }
         };
         let attached = match client.attach(init.committed).await {
             Ok(attached) => attached,
             Err(error) => {
                 self.editor
-                    .fail(id, -32603, &format!("could not attach: {error}"), None)
+                    .fail_if(
+                        setup.fail,
+                        id,
+                        -32603,
+                        &format!("could not attach: {error}"),
+                        None,
+                    )
                     .await;
-                return;
+                return false;
             }
         };
         let session = init.session;
@@ -566,14 +636,15 @@ impl Agent {
                 session::replay(&self.editor, &session, cwd, dir, attached.committed).await
         {
             self.editor
-                .fail(
+                .fail_if(
+                    setup.fail,
                     id,
                     -32603,
                     &format!("could not read the session: {error}"),
                     None,
                 )
                 .await;
-            return;
+            return false;
         }
         // A load of a session this agent already serves keeps the task it has:
         // a second task would send every update of the session twice.
@@ -586,13 +657,15 @@ impl Agent {
             if let Some(commands) = self.served(&session) {
                 let _ = commands.send(Command::Opened { id, new: false }).await;
             }
-            return;
+            return true;
         }
         let model = init.model.as_deref().unwrap_or_default().to_string();
         let level = init.level.as_deref().map(str::to_string);
         let mode = init.mode.as_deref().map(str::to_string);
         let title = stored_title(&self.state, cwd, &session).await;
-        let (models, thought) = self.models(cwd).await;
+        let profile = setup.profile.or_else(|| self.own_profile());
+        let (models, thought) = self.models(cwd, profile.as_deref()).await;
+        let profiles = self.profiles(profile.as_deref()).await;
         let (commands, requests) = mpsc::channel(QUEUE);
         let task = Session::new(
             session.clone(),
@@ -610,26 +683,222 @@ impl Agent {
             init.context_window,
             self.notices,
             self.elicits,
-        );
+        )
+        .with_profiles(profiles.clone());
         tokio::spawn(task.run(client, requests));
+        if let Some(kept) = setup.kept {
+            let _ = commands.send(Command::Restore { kept }).await;
+        }
         // The task answers, with the config options it holds.
-        let _ = commands.send(Command::Opened { id, new }).await;
+        if setup.answer {
+            let _ = commands.send(Command::Opened { id, new }).await;
+        }
         self.sessions.insert(
             session,
             Served {
                 commands,
                 cwd: cwd.to_path_buf(),
+                mcp: setup.mcp,
+                profiles,
+                // A session with records took a prompt, maybe in another agent
+                // before a load here, and a new worker could not start it new.
+                prompted: attached.committed > 0,
             },
         );
+        true
+    }
+
+    /// The words of a worker that runs `profile`, or the agent's own profile
+    /// for none.
+    fn words_for(&self, profile: Option<&str>) -> Vec<OsString> {
+        match profile {
+            Some(name) if profile_of(&self.words).as_deref() != Some(name) => {
+                let mut words = without_profile(&self.words);
+                words.push(OsString::from("--profile"));
+                words.push(OsString::from(name));
+                words
+            }
+            _ => self.words.clone(),
+        }
+    }
+
+    /// The profile this agent runs with: its `--profile`, else
+    /// `REAGENT_PROFILE`.
+    fn own_profile(&self) -> Option<String> {
+        profile_of(&self.words).or_else(env_profile)
+    }
+
+    /// The profile option of a session that runs `current`, or nothing when the
+    /// config folder has no profiles. `none` is offered unless
+    /// `REAGENT_PROFILE` names a profile, which every worker reads.
+    async fn profiles(&self, current: Option<&str>) -> Option<Profiles> {
+        let found = tokio::task::spawn_blocking(reagent_config::profiles)
+            .await
+            .unwrap_or_default();
+        if found.is_empty() {
+            return None;
+        }
+        let mut names = Vec::with_capacity(found.len() + 1);
+        if env_profile().is_none() {
+            names.push(NO_PROFILE.to_string());
+        }
+        names.extend(found.into_iter().filter(|name| name != NO_PROFILE));
+        let current = current.unwrap_or(NO_PROFILE).to_string();
+        if !names.contains(&current) {
+            names.insert(0, current.clone());
+        }
+        Some(Profiles { current, names })
+    }
+
+    /// Sets the profile of `session` for the request `id`: before the first
+    /// prompt, the worker of the session starts over under `value`, with the
+    /// same session id and the settings the editor set.
+    async fn set_profile(&mut self, id: Value, session: &str, value: &str) {
+        let Some(served) = self
+            .sessions
+            .get(session)
+            .filter(|served| !served.commands.is_closed())
+        else {
+            self.editor
+                .fail(
+                    id,
+                    -32002,
+                    "no such session",
+                    Some(json!({"sessionId": session})),
+                )
+                .await;
+            return;
+        };
+        let Some(profiles) = served.profiles.as_ref() else {
+            self.editor
+                .fail(id, -32602, "this agent has no profiles", None)
+                .await;
+            return;
+        };
+        if !profiles.names.iter().any(|name| name == value) {
+            let message = format!("`{value}` is not a value of the option `profile`");
+            self.editor.fail(id, -32602, &message, None).await;
+            return;
+        }
+        if profiles.current == value {
+            let _ = served.commands.send(Command::Options { id }).await;
+            return;
+        }
+        if served.prompted {
+            self.editor
+                .fail(
+                    id,
+                    -32602,
+                    "the profile can change only before the first prompt",
+                    None,
+                )
+                .await;
+            return;
+        }
+        let old = profiles.current.clone();
+        let Some(served) = self.sessions.remove(session) else {
+            return;
+        };
+        // The pid is read while the worker is still listed, so the wait below
+        // waits for its process even when its entry is already gone.
+        let pid = discovery::list(&discovery::folder(&self.state))
+            .await
+            .into_iter()
+            .find(|entry| entry.session == session)
+            .map(|entry| entry.pid);
+        let (done, kept) = tokio::sync::oneshot::channel();
+        let _ = served.commands.send(Command::Leave { done }).await;
+        let kept = kept.await.unwrap_or_default();
+        let error = match gone(&self.state, session, pid).await {
+            Ok(()) => match self.start_as(session, &served, value, &kept).await {
+                Ok(entry) => {
+                    let setup = Setup {
+                        mcp: served.mcp.clone(),
+                        profile: Some(value.to_string()),
+                        kept: Some(kept.clone()),
+                        answer: true,
+                        fail: false,
+                    };
+                    if self
+                        .join(id.clone(), entry, &served.cwd, false, false, setup)
+                        .await
+                    {
+                        return;
+                    }
+                    format!("could not join the worker under {value}")
+                }
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        // The session stays served: by the old worker when it did not stop,
+        // else by a new one under the profile it had.
+        let live = discovery::list(&discovery::folder(&self.state))
+            .await
+            .into_iter()
+            .find(|entry| entry.session == session && Some(entry.pid) == pid);
+        let entry = match live {
+            Some(entry) => Some(entry),
+            None => self.start_as(session, &served, &old, &kept).await.ok(),
+        };
+        let served_again = match entry {
+            Some(entry) => {
+                let setup = Setup {
+                    mcp: served.mcp.clone(),
+                    profile: Some(old),
+                    kept: Some(kept),
+                    answer: false,
+                    fail: false,
+                };
+                self.join(Value::Null, entry, &served.cwd, false, false, setup)
+                    .await
+            }
+            None => false,
+        };
+        let message = match served_again {
+            true => format!("the session kept its profile: {error}"),
+            false => format!("the session was lost: {error}"),
+        };
+        self.editor.fail(id, -32603, &message, None).await;
+    }
+
+    /// Starts a worker for the session `session`, which has no record yet,
+    /// under `profile` with the model the editor set.
+    async fn start_as(
+        &self,
+        session: &str,
+        served: &Served,
+        profile: &str,
+        kept: &Kept,
+    ) -> Result<discovery::Entry, String> {
+        let words = match profile {
+            NO_PROFILE => without_profile(&self.words),
+            name => self.words_for(Some(name)),
+        };
+        let mut words = crate::tui::new_flags(words);
+        words.push(OsString::from("--session-id"));
+        words.push(OsString::from(session));
+        if let Some(model) = &kept.model {
+            words.push(OsString::from("--model"));
+            words.push(OsString::from(model));
+        }
+        let flags = self.flags(words, &served.cwd, &served.mcp);
+        crate::tui::start_worker(&self.state, flags).await
     }
 
     /// The `provider/model` texts the model sheet of the terminal UI lists for
     /// `cwd`: the recent ones, then each provider's, each once, with the
     /// reasoning levels each model takes.
-    async fn models(&self, cwd: &Path) -> (Vec<String>, HashMap<String, Vec<String>>) {
+    async fn models(
+        &self,
+        cwd: &Path,
+        profile: Option<&str>,
+    ) -> (Vec<String>, HashMap<String, Vec<String>>) {
         let cwd = cwd.to_path_buf();
         let state = self.state.clone();
-        let profile = profile_of(&self.words);
+        let profile = profile
+            .filter(|name| *name != NO_PROFILE)
+            .map(str::to_string);
         let listed = tokio::task::spawn_blocking(move || {
             crate::tui_host::acp_models_of(&cwd, profile.as_deref(), &state)
         })
@@ -667,12 +936,18 @@ impl Agent {
                 .await;
             return;
         };
+        if config == "profile" {
+            let (session, value) = (session.to_string(), value.to_string());
+            self.set_profile(id, &session, &value).await;
+            return;
+        }
         let Some(config) = Config::read(config) else {
             self.editor
                 .fail(
                     id,
                     -32602,
-                    "the config options are model, thought_level and mode",
+                    "the config options are model, thought_level and mode, and profile when \
+                     the config folder has profiles",
                     None,
                 )
                 .await;
@@ -937,6 +1212,50 @@ impl Agent {
     }
 }
 
+/// The profile `REAGENT_PROFILE` names, when it names one.
+fn env_profile() -> Option<String> {
+    std::env::var("REAGENT_PROFILE")
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
+/// The words without `--profile <name>` and `--profile=<name>`.
+fn without_profile(words: &[OsString]) -> Vec<OsString> {
+    let mut kept = Vec::with_capacity(words.len());
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.to_str() {
+            Some("--profile") => {
+                words.next();
+            }
+            Some(text) if text.starts_with("--profile=") => {}
+            _ => kept.push(word.clone()),
+        }
+    }
+    kept
+}
+
+/// Waits until the worker of `session` is gone, so a new worker can take the
+/// lock of the session: its entry leaves the discovery folder, and then its
+/// process ends, which frees the lock.
+async fn gone(state: &Path, session: &str, pid: Option<u32>) -> Result<(), String> {
+    let folder = discovery::folder(state);
+    let deadline = tokio::time::Instant::now() + GONE;
+    loop {
+        let listed = discovery::list(&folder)
+            .await
+            .iter()
+            .any(|entry| entry.session == session);
+        if !listed && !pid.is_some_and(discovery::alive) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("the worker of {session} did not stop"));
+        }
+        tokio::time::sleep(GONE_STEP).await;
+    }
+}
+
 /// The profile the words name, as `--profile <name>` or `--profile=<name>`.
 fn profile_of(words: &[OsString]) -> Option<String> {
     let mut words = words.iter().filter_map(|word| word.to_str());
@@ -1005,6 +1324,22 @@ async fn session_dir(state: &Path, cwd: &Path, session: &str) -> Option<PathBuf>
 /// The title of the first user text of a stored session, as the session store
 /// keeps it, and nothing for a session with no user text yet.
 async fn stored_title(state: &Path, cwd: &Path, session: &str) -> Option<String> {
+    let entry = stored_entry(state, cwd, session).await?;
+    session::title_of_text(&entry.title)
+}
+
+/// The profile `session` last ran, when it named one.
+async fn stored_profile(state: &Path, cwd: &Path, session: &str) -> Option<String> {
+    let entry = stored_entry(state, cwd, session).await?;
+    Some(entry.profile).filter(|profile| !profile.is_empty())
+}
+
+/// The list entry of `session`.
+async fn stored_entry(
+    state: &Path,
+    cwd: &Path,
+    session: &str,
+) -> Option<reagent_store::list::Entry> {
     let dir = session_dir(state, cwd, session).await?;
     let folder = dir.parent()?.to_path_buf();
     let session = session.to_string();
@@ -1012,8 +1347,7 @@ async fn stored_title(state: &Path, cwd: &Path, session: &str) -> Option<String>
         .await
         .ok()?
         .ok()?;
-    let entry = entries.into_iter().find(|entry| entry.session == session)?;
-    session::title_of_text(&entry.title)
+    entries.into_iter().find(|entry| entry.session == session)
 }
 
 /// Whether `path` is there.
@@ -1469,6 +1803,20 @@ fn separate(text: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn without_profile_drops_both_spellings() {
+        let words: Vec<std::ffi::OsString> =
+            ["--profile", "a", "--model", "m", "--profile=b", "-x"]
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+        let want: Vec<std::ffi::OsString> = ["--model", "m", "-x"]
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert_eq!(super::without_profile(&words), want);
+    }
+
     use super::PICTURE_CAP;
     use super::Picture;
     use super::add;

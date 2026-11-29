@@ -169,6 +169,21 @@ impl Editor {
         self.refuse(id, code, message, data).await;
     }
 
+    /// [`Editor::fail`] when `answer` says the request is this caller's to
+    /// answer.
+    pub(super) async fn fail_if(
+        &self,
+        answer: bool,
+        id: Value,
+        code: i32,
+        message: &str,
+        data: Option<Value>,
+    ) {
+        if answer {
+            self.fail(id, code, message, data).await;
+        }
+    }
+
     /// Answers the request `id` as cancelled, which is the one answer a request
     /// a `$/cancel_request` took gets: the task that works on it answers into
     /// nothing.

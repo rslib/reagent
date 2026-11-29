@@ -28,6 +28,7 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::oneshot;
 
 use super::editor::Editor;
 use super::editor::Reply;
@@ -130,6 +131,31 @@ impl State {
     }
 }
 
+/// The value of the profile option for a session that runs no profile.
+pub(super) const NO_PROFILE: &str = "none";
+
+/// The profile option of a session: the profile it runs, and the ones the
+/// editor may pick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Profiles {
+    /// The profile the session runs, or [`NO_PROFILE`].
+    pub(super) current: String,
+    /// The values the editor may pick, `current` among them.
+    pub(super) names: Vec<String>,
+}
+
+/// The settings the editor set on a session, which the session takes again
+/// when its worker starts over under another profile.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Kept {
+    /// The `provider/model` the editor picked.
+    pub(super) model: Option<String>,
+    /// The reasoning level the editor picked.
+    pub(super) level: Option<String>,
+    /// The mode the editor picked.
+    pub(super) mode: Option<String>,
+}
+
 /// One config option of a session, as `session/set_config_option` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Config {
@@ -161,6 +187,22 @@ impl Config {
             Config::Mode => "mode",
         }
     }
+}
+
+/// The option of the profile, of the profiles the editor may pick.
+fn profile_option(profiles: &Profiles) -> Value {
+    let options: Vec<Value> = profiles
+        .names
+        .iter()
+        .map(|name| json!({"value": name, "name": name}))
+        .collect();
+    json!({
+        "id": "profile",
+        "name": "Profile",
+        "type": "select",
+        "currentValue": profiles.current,
+        "options": options,
+    })
 }
 
 /// Why a session did not take a value the editor set.
@@ -220,6 +262,14 @@ pub(super) enum Command {
     /// Ends this task: the work of the session stops as a cancel stops it, the
     /// turn that waits answers `cancelled`, and the request `id` is answered.
     Close { id: Value },
+    /// Answers the request `id` with every option, unchanged.
+    Options { id: Value },
+    /// Ends this task without a line to the editor and leaves the worker, so it
+    /// stops: the settings the editor set go to `done`.
+    Leave { done: oneshot::Sender<Kept> },
+    /// Sets again the level and the mode the editor set before the worker
+    /// started over, and keeps them as the editor's.
+    Restore { kept: Kept },
 }
 
 /// What one step of a session's task came to.
@@ -259,6 +309,10 @@ pub(super) struct Session {
     id: String,
     /// The folder the session runs in.
     cwd: PathBuf,
+    /// The profile option, for an agent whose config folder has profiles.
+    profiles: Option<Profiles>,
+    /// The settings the editor set, which a restart takes again.
+    chosen: Kept,
     /// The editor on the other end.
     editor: Editor,
     /// The channel this task listens on, which a task it starts answers on.
@@ -352,6 +406,8 @@ impl Session {
         Session {
             id,
             cwd,
+            profiles: None,
+            chosen: Kept::default(),
             editor,
             commands,
             tools: Vec::new(),
@@ -380,6 +436,12 @@ impl Session {
             cancelled: false,
             ended: None,
         }
+    }
+
+    /// The session with the profile option `profiles`.
+    pub(super) fn with_profiles(mut self, profiles: Option<Profiles>) -> Self {
+        self.profiles = profiles;
+        self
     }
 
     /// The id of the next message this session names: opaque, unique, and
@@ -459,7 +521,11 @@ impl Session {
     /// editor may pick, the reasoning level it sends and the mode it decides
     /// with.
     fn options(&self) -> Value {
-        json!([self.model_option(), self.level_option(), self.mode_option(),])
+        let mut options = vec![self.model_option(), self.level_option(), self.mode_option()];
+        if let Some(profiles) = &self.profiles {
+            options.push(profile_option(profiles));
+        }
+        Value::Array(options)
     }
 
     /// The option of the model the session runs, of the models the editor may
@@ -686,6 +752,28 @@ impl Session {
                 self.set_mode(id, mode, client).await;
                 true
             }
+            Command::Options { id } => {
+                self.editor
+                    .respond(id, json!({"configOptions": self.options()}))
+                    .await;
+                true
+            }
+            Command::Leave { done } => {
+                let _ = client.detach().await;
+                let _ = done.send(std::mem::take(&mut self.chosen));
+                false
+            }
+            Command::Restore { kept } => {
+                // A value the new worker refuses stays the editor's pick, so a
+                // later switch tries it again.
+                for (config, value) in [(Config::Level, &kept.level), (Config::Mode, &kept.mode)] {
+                    if let Some(value) = value {
+                        let _ = self.apply(config, value, client).await;
+                    }
+                }
+                self.chosen = kept;
+                true
+            }
             Command::Close { id } => {
                 // The work of the session stops the way a cancel stops it, and a
                 // turn that waits for it is answered `cancelled` before the
@@ -759,6 +847,12 @@ impl Session {
         // the value the worker already reported changes nothing, and it sends no
         // notice, so it leaves no marker that would hide a later change of
         // another client to that value.
+        let chosen = match config {
+            Config::Model => &mut self.chosen.model,
+            Config::Level => &mut self.chosen.level,
+            Config::Mode => &mut self.chosen.mode,
+        };
+        *chosen = Some(value.to_string());
         if config == Config::Mode {
             self.asked_mode = None;
             if value == "bypass" && self.state.mode != value {

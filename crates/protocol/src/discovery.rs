@@ -464,7 +464,8 @@ pub fn socket_path(folder: &Path, session: &str) -> Result<PathBuf, PathTooLong>
     Ok(path)
 }
 
-fn alive(pid: u32) -> bool {
+/// Whether the process `pid` still runs.
+pub fn alive(pid: u32) -> bool {
     // Pid 0 and a negative pid name process groups, not one worker.
     let Ok(pid) = i32::try_from(pid) else {
         return false;

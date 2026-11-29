@@ -493,3 +493,189 @@ async fn acp_load_reports_the_mode_in_force() {
         "{answer}"
     );
 }
+
+/// Writes the profile `name` of the agent's config folder with `text`.
+async fn profile(state: &Path, name: &str, text: &str) {
+    let folder = state.join("config").join("reagent").join("profiles");
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .expect("the profiles folder");
+    tokio::fs::write(folder.join(format!("{name}.toml")), text)
+        .await
+        .expect("writes the profile");
+}
+
+/// A profile set before the first prompt starts the session's worker over
+/// under that profile: the session keeps its id and the mode the editor set,
+/// takes the profile's model, and answers prompts.
+#[tokio::test]
+async fn acp_profile_option_restarts_the_session_with_the_profile() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    profile(state.path(), "lab", "model = \"lab-model\"\n").await;
+    let provider = script(state.path(), r#"{"replies":[{"text":"from lab"}]}"#).await;
+    let mut acp = Acp::start(state.path(), &cwd, &["--provider", provider.as_str()]).await;
+    acp.initialize().await;
+    let id = acp
+        .request("session/new", json!({"cwd": path(&cwd), "mcpServers": []}))
+        .await;
+    let answer = acp.answer(id).await;
+    let options = &answer["result"]["configOptions"];
+    let session = answer["result"]["sessionId"]
+        .as_str()
+        .expect("a session id")
+        .to_string();
+    assert_eq!(
+        option_ids(options),
+        ["model", "thought_level", "mode", "profile"],
+        "{answer}"
+    );
+    assert_eq!(values_of(options, "profile"), ["none", "lab"], "{answer}");
+    assert_eq!(current_of(options, "profile"), "none", "{answer}");
+    assert!(
+        !current_of(options, "model").contains("lab-model"),
+        "{answer}"
+    );
+
+    let answer = acp.set_option(&session, "mode", "accept-edits").await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    let answer = acp.set_option(&session, "profile", "lab").await;
+    assert!(answer.get("error").is_none(), "{answer} {}", acp.said());
+    let options = &answer["result"]["configOptions"];
+    assert_eq!(current_of(options, "profile"), "lab", "{answer}");
+    let model = current_of(options, "model").to_string();
+    assert!(model.ends_with("lab-model"), "{answer}");
+    assert_eq!(current_of(options, "mode"), "accept-edits", "{answer}");
+
+    // A model and a level the editor set stay through a switch.
+    let picked = model.replace("lab-model", "picked-model");
+    let answer = acp.set_option(&session, "model", &picked).await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    let answer = acp.set_option(&session, "thought_level", "low").await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    let answer = acp.set_option(&session, "profile", "none").await;
+    let options = &answer["result"]["configOptions"];
+    assert_eq!(current_of(options, "profile"), "none", "{answer}");
+    assert_eq!(current_of(options, "model"), picked, "{answer}");
+    assert_eq!(current_of(options, "thought_level"), "low", "{answer}");
+    assert_eq!(current_of(options, "mode"), "accept-edits", "{answer}");
+    let answer = acp.set_option(&session, "profile", "lab").await;
+    let options = &answer["result"]["configOptions"];
+    assert_eq!(current_of(options, "profile"), "lab", "{answer}");
+    assert_eq!(current_of(options, "model"), picked, "{answer}");
+
+    let answer = acp.set_option(&session, "profile", "lab").await;
+    assert_eq!(
+        current_of(&answer["result"]["configOptions"], "profile"),
+        "lab",
+        "the same profile again changes nothing: {answer}"
+    );
+    let answer = acp.set_option(&session, "profile", "nope").await;
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+
+    let id = acp.prompt(&session, "hello").await;
+    let lines = acp.until(|line| line["id"].as_u64() == Some(id)).await;
+    let answer = lines.last().expect("an answer");
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(
+        chunks(&lines, "agent_message_chunk").contains("from lab"),
+        "{lines:?}"
+    );
+    for line in &lines[..lines.len() - 1] {
+        assert_eq!(line["params"]["sessionId"], session.as_str(), "{line}");
+    }
+
+    let answer = acp.set_option(&session, "profile", "none").await;
+    assert_eq!(
+        answer["error"]["code"], -32602,
+        "the profile is fixed after the first prompt: {answer}"
+    );
+
+    // Another agent that loads the session runs it under the same profile.
+    let mut second = Acp::start(state.path(), &cwd, &["--provider", provider.as_str()]).await;
+    second.initialize().await;
+    let answer = second.load(&session, &cwd).await;
+    assert_eq!(
+        current_of(&answer["result"]["configOptions"], "profile"),
+        "lab",
+        "{answer}"
+    );
+}
+
+/// A session that took a prompt keeps its profile, also in another agent that
+/// loads it, and it still answers prompts after the refusal.
+#[tokio::test]
+async fn acp_profile_is_refused_after_the_first_prompt() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    profile(state.path(), "lab", "model = \"lab-model\"\n").await;
+    let provider = script(
+        state.path(),
+        r#"{"replies":[{"text":"one"},{"text":"two"}]}"#,
+    )
+    .await;
+    let mut first = Acp::start(state.path(), &cwd, &["--provider", provider.as_str()]).await;
+    first.initialize().await;
+    let session = first.new_session(&cwd).await;
+    let id = first.prompt(&session, "hello").await;
+    first.until(|line| line["id"].as_u64() == Some(id)).await;
+    drop(first);
+
+    let mut second = Acp::start(state.path(), &cwd, &["--provider", provider.as_str()]).await;
+    second.initialize().await;
+    let answer = second.load(&session, &cwd).await;
+    assert_eq!(
+        current_of(&answer["result"]["configOptions"], "profile"),
+        "none",
+        "{answer}"
+    );
+    let answer = second.set_option(&session, "profile", "lab").await;
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+
+    let id = second.prompt(&session, "again").await;
+    let lines = second.until(|line| line["id"].as_u64() == Some(id)).await;
+    let answer = lines.last().expect("an answer");
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+}
+
+/// A profile whose worker cannot start answers the set with an error, and the
+/// session goes on under the profile it had.
+#[tokio::test]
+async fn acp_profile_that_fails_to_start_keeps_the_session() {
+    let state = state();
+    let cwd = work(state.path()).await;
+    profile(state.path(), "broken", "model = 3\n").await;
+    let provider = script(state.path(), r#"{"replies":[{"text":"still here"}]}"#).await;
+    let mut acp = Acp::start(state.path(), &cwd, &["--provider", provider.as_str()]).await;
+    acp.initialize().await;
+    let session = acp.new_session(&cwd).await;
+    let answer = acp.set_option(&session, "mode", "accept-edits").await;
+    assert!(answer.get("error").is_none(), "{answer}");
+
+    let answer = acp.set_option(&session, "profile", "broken").await;
+    assert_eq!(answer["error"]["code"], -32603, "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("the session kept its profile"),
+        "{answer}"
+    );
+
+    let answer = acp.set_option(&session, "profile", "none").await;
+    assert_eq!(
+        current_of(&answer["result"]["configOptions"], "profile"),
+        "none",
+        "{answer}"
+    );
+    assert_eq!(
+        current_of(&answer["result"]["configOptions"], "mode"),
+        "accept-edits"
+    );
+    let id = acp.prompt(&session, "hello").await;
+    let lines = acp.until(|line| line["id"].as_u64() == Some(id)).await;
+    let answer = lines.last().expect("an answer");
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(
+        chunks(&lines, "agent_message_chunk").contains("still here"),
+        "{lines:?}"
+    );
+}
