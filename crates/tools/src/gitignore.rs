@@ -74,14 +74,18 @@ impl Pattern {
             let name = sub.rsplit(|b| *b == b'/').next().unwrap_or(sub);
             return wildmatch(&self.glob, name);
         }
-        // Like git, compare the literal head first and wildmatch only the rest:
-        // `ab**/*.b` must match `ab.b`.
+        // Like git, compare the literal head first and wildmatch only the rest.
         let pre = self.prefix;
         if sub.len() < pre || sub[..pre] != self.glob[..pre] {
             return false;
         }
         if pre == self.glob.len() && sub.len() == pre {
             return true;
+        }
+        // Cut off its head, the `**` of `ab**/` would look bound by a `/` and
+        // match nothing, which git 2.56 no longer does.
+        if pre > 0 && self.glob[pre - 1] != b'/' && self.glob[pre..].starts_with(b"**") {
+            return wildmatch(&self.glob[pre - 1..], &sub[pre - 1..]);
         }
         wildmatch(&self.glob[pre..], &sub[pre..])
     }
@@ -380,11 +384,12 @@ mod tests {
 
     #[test]
     fn literal_head_is_split_before_wildmatch() {
-        assert!(file("ab**/*.b\n", "ab.b"));
+        assert!(!file("ab**/*.b\n", "ab.b"));
         assert!(file("ab**/*.b\n", "ab/x.b"));
         assert!(file("/a**/a\n", "a/a"));
         assert!(file("/a**/a\n", "ax/a"));
         assert!(!file("/a**/a\n", "b/a"));
+        assert!(!file("/a**/a\n", "a/b/a"));
     }
 
     #[test]
@@ -515,27 +520,27 @@ build/\ndocs/*.md\n!docs/keep.md\n**/cache\nlogs/**\na/**/z.txt\ntemp?.dat\n[abc
         false
     }
 
-    /// A `**` that a `/` does not bound on both sides. git up to 2.55 lets it
-    /// match zero characters, so `ab**/` also matches a bare `ab`; git 2.56
-    /// reads it as a plain `*`, as its docs say. Our matcher keeps the older
-    /// reading for now, so these rules stay out of the comparison with
-    /// whatever git the machine has.
+    /// A `**` that a `/` does not bound on both sides is a plain `*`, as
+    /// gitignore(5) says and git 2.56 does. Git up to 2.55 let `ab**/` match a
+    /// bare `ab`, so these rules stay out of the comparison with whatever git
+    /// the machine has.
     #[test]
-    fn a_double_star_inside_a_name_keeps_the_older_git_reading() {
+    fn a_double_star_inside_a_name_is_a_plain_star() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join(".gitignore"), "ab**/*.b\n/a**/a\n").unwrap();
-        for f in ["ab.b", "ab/x.b", "a/a", "ax/a", "a/b/a", "b/a"] {
+        for f in ["ab.b", "ab/x.b", "abz/x.b", "a/a", "ax/a", "a/b/a", "b/a"] {
             let full = root.join(f);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(&full, "x").unwrap();
         }
         for (path, ignored) in [
-            ("ab.b", true),
+            ("ab.b", false),
             ("ab/x.b", true),
+            ("abz/x.b", true),
             ("a/a", true),
             ("ax/a", true),
-            ("a/b/a", true),
+            ("a/b/a", false),
             ("b/a", false),
         ] {
             assert_eq!(decide(root, path), ignored, "{path}");
@@ -556,6 +561,9 @@ build/\ndocs/*.md\n!docs/keep.md\n**/cache\nlogs/**\na/**/z.txt\ntemp?.dat\n[abc
         std::fs::create_dir_all(&root).unwrap();
         let git = |args: &[&str]| {
             let mut cmd = Command::new("git");
+            for name in reagent_util::git::REPO_ENV {
+                cmd.env_remove(name);
+            }
             cmd.arg("-C")
                 .arg(&root)
                 .args(args)
