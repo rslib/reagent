@@ -60,7 +60,8 @@ of `session/new`, and this agent passes each of them to its worker as one
 | `session/cancel` | Stops the open turn. The prompt then answers `cancelled`. |
 | `$/cancel_request` | Stops the prompt its `requestId` names, the way `session/cancel` does. An id that names no prompt this agent waits for is ignored. |
 
-`configOptions` holds three options, each of type `select`:
+`configOptions` holds three options, each of type `select`, and a fourth when
+the config folder has profiles:
 
 - `model`, of category `model`: its `currentValue` is the `provider/model` the
   worker runs, and its options are the models the model sheet of the terminal
@@ -77,6 +78,21 @@ of `session/new`, and this agent passes each of them to its worker as one
   them.
 - `mode`, of category `mode`: its `currentValue` is the permission mode, and
   its options are `default`, `accept-edits`, `bypass` and `auto`.
+- `profile`, with no category: its options are the profiles in
+  `<config dir>/profiles/`, and `none` for no profile unless `REAGENT_PROFILE`
+  is set.
+  Its `currentValue` is the profile of the session, which starts as the
+  `--profile` of `reagent acp`, else `REAGENT_PROFILE`, else `none`.
+  A set before the first prompt starts the worker of the session over under
+  that profile, with the same session id.
+  The session then runs the model the editor set, else the profile's model, and
+  keeps the reasoning level and the mode the editor set.
+  After the first prompt a set of another profile is `-32602`, because a profile
+  also sets the tools, the sandbox and the policies of a run.
+  A failed start answers `-32603`, and the session goes on under the profile
+  it had when a worker can still start under it.
+  A later `session/load` of a session that took a prompt keeps the profile it
+  last ran, while that profile is still there.
 
 `modes` names the mode in force as `currentModeId` and the same four as
 `availableModes`. A mode the run does not enable, `bypass`, is refused by the
