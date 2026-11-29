@@ -835,8 +835,12 @@ async fn gateway_a_parked_approval_is_given_by_a_plugin() {
         "by": "ray",
     }))
     .await;
+    // The approval closes before the plugin logs the verdict of its answer.
     let told = home
-        .told_until(|told| told.iter().any(|entry| entry["event"] == "approval_closed"))
+        .told_until(|told| {
+            !verdicts(told).is_empty()
+                && told.iter().any(|entry| entry["event"] == "approval_closed")
+        })
         .await;
     assert_eq!(verdicts(&told), ["ok"], "{told:?}");
     let closed = event(&told, "approval_closed");
@@ -1152,9 +1156,12 @@ async fn gateway_a_contact_forwards_again_and_the_hops_stop_at_sixteen() {
         serde_json::json!({"qid": entry.qid, "token": bob, "forward": "carol", "note": "ask Carol"}),
     )
     .await;
+    // The forward reaches Carol before Bob's plugin logs its verdict.
     let heard = told_until_in(&mail, |told| {
-        told.iter()
-            .any(|entry| entry["event"] == "question_forwarded" && entry["hop"] == 2)
+        !verdicts(told).is_empty()
+            && told
+                .iter()
+                .any(|entry| entry["event"] == "question_forwarded" && entry["hop"] == 2)
     })
     .await;
     assert_eq!(verdicts(&heard)[0], "ok", "{heard:?}");
