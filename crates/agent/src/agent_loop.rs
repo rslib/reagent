@@ -14,7 +14,7 @@ use reagent_ai::{
 use crate::archive::Archive;
 use crate::batch::{Note, Outcome, run_all_noted};
 use crate::compact::{Compact, Compacted};
-use crate::event::{DropReason, Event, MessageState, TurnEndReason};
+use crate::event::{DropReason, Event, MessageState, TurnEndReason, UsageNotes};
 use crate::guard::approval::Approvals;
 use crate::guard::{Answer, Guard};
 use crate::hook::{EventHook, Seen, TurnHook};
@@ -2054,10 +2054,10 @@ impl<'a> Agent<'a> {
         let batch_cap = events.max_capacity().min(EVENT_BATCH);
         // Grown on use: a tool turn has a few events, a long answer fills it.
         let mut raw: Vec<(StreamEvent, Option<Event>)> = Vec::new();
-        // The plan limits this call's reply named, which its usage event
-        // carries. They start empty: a call never inherits the limits of the
-        // one before it.
-        let mut limits: Option<Box<reagent_ai::Limits>> = None;
+        // What this call's reply named besides its counts, which its usage
+        // event carries. It starts empty: a call never inherits the limits or
+        // the served model of the one before it.
+        let mut notes: Option<Box<UsageNotes>> = None;
         loop {
             let Some(step) = step(&mut stream, &self.token, inbox.as_deref_mut()).await else {
                 return ConsumeOutcome::Cancelled;
@@ -2073,7 +2073,7 @@ impl<'a> Agent<'a> {
             let Some(item) = item else {
                 return ConsumeOutcome::Finished;
             };
-            let batch = take_ready(&mut stream, item, &mut raw, batch_cap, &mut limits);
+            let batch = take_ready(&mut stream, item, &mut raw, batch_cap, &mut notes);
             // One reservation covers the batch. A cancel while waiting for it
             // stops the run before any event of the batch lands, so the
             // assembler never runs ahead of what the receiver saw. A batch with
@@ -2756,7 +2756,7 @@ fn take_ready(
     first: Result<StreamEvent, Error>,
     raw: &mut Vec<(StreamEvent, Option<Event>)>,
     cap: usize,
-    limits: &mut Option<Box<reagent_ai::Limits>>,
+    notes: &mut Option<Box<UsageNotes>>,
 ) -> Batch {
     raw.clear();
     let mut batch = Batch {
@@ -2769,12 +2769,18 @@ fn take_ready(
         match next {
             Ok(event) => {
                 let closes = matches!(event, StreamEvent::ToolCallEnd { .. });
-                // The limits come first, before the usage event that carries
-                // them, so the batch always has them by then.
-                if let StreamEvent::Limits(found) = &event {
-                    *limits = Some(found.clone());
+                // The limits and the served model come first, before the usage
+                // event that carries them, so the batch always has them by then.
+                match &event {
+                    StreamEvent::Limits(found) => {
+                        notes.get_or_insert_default().limits = Some(**found);
+                    }
+                    StreamEvent::Served(model) => {
+                        notes.get_or_insert_default().served = Some(model.clone());
+                    }
+                    _ => {}
                 }
-                let mapped = stream_event(&event, limits);
+                let mapped = stream_event(&event, notes);
                 batch.sent += usize::from(mapped.is_some());
                 raw.push((event, mapped));
                 if closes {
@@ -2841,10 +2847,10 @@ async fn reserve<'a>(
 ///
 /// The completed tool call is reported by the [`Assembler`] (which knows the
 /// tool name and its assembled arguments), so `ToolCallEnd` maps to nothing
-/// here. `limits` is the plan limits of the call in flight, which its usage
-/// event carries: it stays `None`, and allocates nothing, for a reply whose
-/// headers named none.
-fn stream_event(event: &StreamEvent, limits: &Option<Box<reagent_ai::Limits>>) -> Option<Event> {
+/// here. `notes` is the plan limits and the served model of the call in flight,
+/// which its usage event carries: it stays `None`, and allocates nothing, for a
+/// reply that named neither.
+fn stream_event(event: &StreamEvent, notes: &Option<Box<UsageNotes>>) -> Option<Event> {
     Some(match event {
         StreamEvent::TextDelta(text) => Event::TextDelta(text.clone()),
         StreamEvent::ThinkingDelta(text) => Event::ThinkingDelta(text.clone()),
@@ -2852,7 +2858,7 @@ fn stream_event(event: &StreamEvent, limits: &Option<Box<reagent_ai::Limits>>) -
             id: id.clone(),
             name: name.clone(),
         },
-        StreamEvent::Usage(usage) => Event::Usage(*usage, limits.clone()),
+        StreamEvent::Usage(usage) => Event::Usage(*usage, notes.clone()),
         _ => return None,
     })
 }
@@ -3232,6 +3238,9 @@ impl Assembler {
             // The plan limits ride on the usage event, never on the reply's
             // usage: a stored reply carries none.
             StreamEvent::Limits(_) => {}
+            // The served model is told to clients as an event and is not part
+            // of the stored reply.
+            StreamEvent::Served(_) => {}
             StreamEvent::Stop(reason) => self.stop_reason = Some(reason),
             StreamEvent::Replay(value) => self.replay = Some(value),
         }
@@ -3551,7 +3560,10 @@ mod tests {
         events
             .iter()
             .filter_map(|event| match event {
-                Event::Usage(usage, limits) => Some((*usage, limits.clone())),
+                Event::Usage(usage, notes) => Some((
+                    *usage,
+                    notes.as_ref().and_then(|notes| notes.limits).map(Box::new),
+                )),
                 _ => None,
             })
             .collect()
@@ -3580,6 +3592,67 @@ mod tests {
         // ones its response's headers named.
         assert_eq!((reported.input_tokens, reported.output_tokens), (10, 5));
         assert_eq!(carried.as_deref(), Some(&limits()));
+    }
+
+    #[tokio::test]
+    async fn served_the_usage_carries_the_model_of_its_own_call() {
+        // Only the first call names a served model, so the second usage carries
+        // none: the model ends with its call, and the stored reply never has it.
+        let mut first = tool_reply("call-1", "echo", r#"{"message":"hi"}"#);
+        first.insert(0, StreamEvent::Served(Text::from("x/served")));
+        first.insert(
+            first.len() - 1,
+            StreamEvent::Usage(Usage {
+                input_tokens: 10,
+                ..Usage::default()
+            }),
+        );
+        let second = limited_reply(
+            Usage {
+                input_tokens: 20,
+                ..Usage::default()
+            },
+            None,
+        );
+        let provider = FakeProvider::new(vec![first, second]);
+        let registry = registry();
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut history = vec![Message::user("hello")];
+
+        Agent::new(&provider, &registry, config(), CancellationToken::new())
+            .run(&mut history, None, &tx)
+            .await;
+
+        let events = drain(tx, &mut rx);
+        let served: Vec<Option<&str>> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Usage(_, notes) => {
+                    Some(notes.as_ref().and_then(|notes| notes.served.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(served, [Some("x/served"), None]);
+        let json = serde_json::to_string(&history).expect("history serializes");
+        assert!(!json.contains("x/served"), "{json}");
+    }
+
+    #[test]
+    fn served_the_journal_bytes_of_a_reply_do_not_change() {
+        let bytes = |served: bool| {
+            let mut assembler = Assembler::new();
+            if served {
+                assembler.push(StreamEvent::Served("x/served".into()));
+            }
+            assembler.push(StreamEvent::TextDelta("hi".into()));
+            assembler.push(StreamEvent::Stop(StopReason::EndTurn));
+            let message = assembler.finish("p".into(), "m".into());
+            let mut out = Vec::new();
+            reagent_ai::record::encode_message(&mut out, &Message::Assistant(message));
+            out
+        };
+        assert_eq!(bytes(true), bytes(false));
     }
 
     #[tokio::test]

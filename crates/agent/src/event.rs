@@ -85,10 +85,10 @@ pub enum Event {
         /// text results that are almost every call, which allocates nothing.
         images: Vec<reagent_ai::Image>,
     },
-    /// Running token counts for this turn, with the plan limits the reply's
-    /// headers named, when they named any. A call that named none carries
-    /// `None`; the limits never come from an earlier call.
-    Usage(Usage, Option<Box<Limits>>),
+    /// Running token counts for this turn, with what the call named besides:
+    /// the plan limits and the serving model. A call that named none carries
+    /// `None`; the notes never come from an earlier call.
+    Usage(Usage, Option<Box<UsageNotes>>),
     /// One provider call ended with a reason.
     TurnEnd(TurnEndReason),
     /// The whole run ended with a reason, once, after the last `TurnEnd`.
@@ -192,6 +192,17 @@ pub enum Event {
         /// accepted the one the `set` named.
         mode: Option<PermissionMode>,
     },
+}
+
+/// What one call named besides its token counts. Boxed in [`Event::Usage`], so
+/// the event stays small and a call that named nothing allocates nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsageNotes {
+    /// The plan limits the reply's headers named.
+    pub limits: Option<Limits>,
+    /// The model that served the reply, when a router sent the call to a model
+    /// other than the asked one.
+    pub served: Option<Text>,
 }
 
 /// What [`Event::ApprovalRequest`] shows a client.

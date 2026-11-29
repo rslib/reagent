@@ -65,6 +65,10 @@ enum Line<'a> {
         /// it. Not the wire name.
         #[serde(skip_serializing_if = "Option::is_none")]
         provider: Option<&'a str>,
+        /// The model that served the reply, when a router sent the request to
+        /// a model other than the one it named.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        served: Option<&'a str>,
         /// The plan limits the provider sent with the reply, when it sent any.
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<LimitsLine>,
@@ -386,7 +390,7 @@ fn write(buf: &mut Vec<u8>, event: &Event, names: Names<'_>, tailed: bool) {
                 images: image_lines(images),
             }
         }
-        Event::Usage(usage, limits) => Line::Usage {
+        Event::Usage(usage, notes) => Line::Usage {
             input: usage.input_tokens,
             output: usage.output_tokens,
             cache_read: usage.cache_read_tokens,
@@ -395,7 +399,8 @@ fn write(buf: &mut Vec<u8>, event: &Event, names: Names<'_>, tailed: bool) {
             cost: usage.cost,
             model: names.model,
             provider: names.provider,
-            limits: LimitsLine::of(limits.as_deref()),
+            served: notes.as_ref().and_then(|notes| notes.served.as_deref()),
+            limits: LimitsLine::of(notes.as_ref().and_then(|notes| notes.limits.as_ref())),
         },
         Event::TurnEnd(reason) => Line::TurnEnd {
             reason: turn_reason(reason),
@@ -763,7 +768,13 @@ mod tests {
     #[test]
     fn a_usage_line_with_limits_and_names_carries_exactly_their_keys() {
         let line = named_line(
-            &Event::Usage(usage(), Some(Box::new(limits()))),
+            &Event::Usage(
+                usage(),
+                Some(Box::new(reagent_agent::event::UsageNotes {
+                    limits: Some(limits()),
+                    served: None,
+                })),
+            ),
             Names {
                 model: Some("gpt-5"),
                 provider: Some("chatgpt"),
@@ -828,7 +839,13 @@ mod tests {
             }),
         };
         let line = named_line(
-            &Event::Usage(usage(), Some(Box::new(limits))),
+            &Event::Usage(
+                usage(),
+                Some(Box::new(reagent_agent::event::UsageNotes {
+                    limits: Some(limits),
+                    served: None,
+                })),
+            ),
             Names::default(),
         );
         assert_eq!(

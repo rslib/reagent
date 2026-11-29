@@ -137,6 +137,17 @@ pub fn parse_chunks(wire: Wire, chunks: Vec<Bytes>) -> Vec<Result<StreamEvent, E
         .expect("chunks from memory are always ready")
 }
 
+/// Runs `chunks` through the real stream glue and the chat parser of a request
+/// that asked for `model`, as [`parse_chunks`] does, so a `Served` event can
+/// come out.
+pub fn parse_chat_chunks_for(model: &str, chunks: Vec<Bytes>) -> Vec<Result<StreamEvent, Error>> {
+    let input = stream::iter(chunks.into_iter().map(Ok));
+    crate::openai::event_stream(input, crate::openai::chat::StreamParser::for_model(model))
+        .collect::<Vec<_>>()
+        .now_or_never()
+        .expect("chunks from memory are always ready")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

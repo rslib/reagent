@@ -59,6 +59,9 @@ pub enum StreamEvent {
     /// The wire's own fields for sending the reply back, kept as
     /// [`AssistantMessage::replay`].
     Replay(Text),
+    /// The model that served the reply, when a router sent it to a model other
+    /// than the asked one. Sent once, and never stored in the journal.
+    Served(Text),
 }
 
 /// Retry metadata a provider sent with an error, captured from the response

@@ -523,6 +523,96 @@ async fn usage_cost_comes_from_the_cached_price() {
     assert_eq!(summary["context_window"], 8000, "{summary}");
 }
 
+/// A script of three turns that read a file: the first and the second were
+/// served by `x/one`, the third by `x/two`.
+const SERVED_SCRIPT: &str = r#"{"replies": [
+    {"served": "x/one", "calls": [{"name": "read", "arguments": {"path": "notes.txt"}}],
+     "usage": {"input": 1, "output": 1, "cache_read": 0, "cache_write": 0, "reasoning": 0}},
+    {"served": "x/one", "calls": [{"name": "read", "arguments": {"path": "notes.txt"}}],
+     "usage": {"input": 1, "output": 1, "cache_read": 0, "cache_write": 0, "reasoning": 0}},
+    {"served": "x/two", "text": "done",
+     "usage": {"input": 1, "output": 1, "cache_read": 0, "cache_write": 0, "reasoning": 0}}
+]}"#;
+
+#[tokio::test]
+async fn cli_json_usage_line_names_the_served_model() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let script = tmp.path().join("script.json");
+    tokio::fs::write(&script, SERVED_SCRIPT)
+        .await
+        .expect("write script");
+    tokio::fs::write(tmp.path().join("notes.txt"), "hello\n")
+        .await
+        .expect("write notes");
+    let script_arg = format!("fake:{}", script.display());
+    let output = run(
+        tmp.path(),
+        &["--json", "--provider", &script_arg, "-p", "read"],
+    )
+    .await;
+    assert!(output.status.success());
+    let lines = json_lines(&output.stdout);
+    let served: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "usage")
+        .map(|line| &line["served"])
+        .collect();
+    assert_eq!(served, ["x/one", "x/one", "x/two"]);
+}
+
+#[tokio::test]
+async fn cli_json_usage_line_without_a_served_model_has_no_field() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let script = tmp.path().join("script.json");
+    tokio::fs::write(
+        &script,
+        r#"{"replies": [{"text": "hi", "usage": {
+            "input": 1, "output": 1, "cache_read": 0, "cache_write": 0, "reasoning": 0
+        }}]}"#,
+    )
+    .await
+    .expect("write script");
+    let script_arg = format!("fake:{}", script.display());
+    let output = run(
+        tmp.path(),
+        &["--json", "--provider", &script_arg, "-p", "hi"],
+    )
+    .await;
+    assert!(output.status.success());
+    let lines = json_lines(&output.stdout);
+    let usage = lines
+        .iter()
+        .find(|line| line["type"] == "usage")
+        .expect("a usage line");
+    assert!(usage.get("served").is_none(), "{usage}");
+}
+
+#[tokio::test]
+async fn cli_plain_run_names_the_served_model_when_it_changes() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let script = tmp.path().join("script.json");
+    tokio::fs::write(&script, SERVED_SCRIPT)
+        .await
+        .expect("write script");
+    tokio::fs::write(tmp.path().join("notes.txt"), "hello\n")
+        .await
+        .expect("write notes");
+    let script_arg = format!("fake:{}", script.display());
+    let output = run(tmp.path(), &["--provider", &script_arg, "-p", "read"]).await;
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let notes: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("reagent: served by "))
+        .collect();
+    assert_eq!(
+        notes,
+        ["reagent: served by x/one", "reagent: served by x/two"],
+        "{stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "done\n");
+}
+
 #[tokio::test]
 async fn cli_json_without_json_flag_prints_plain_final_text() {
     let tmp = tempfile::tempdir().expect("temp dir");

@@ -1593,7 +1593,7 @@ impl PluginEvents {
 /// the provider, or its model, at the peak rule of that price.
 fn priced_usage(usage: Usage, billing: Option<Billing>) -> Usage {
     match priced(Event::Usage(usage, None), billing) {
-        Event::Usage(usage, _) => usage,
+        Event::Usage(usage, ..) => usage,
         _ => usage,
     }
 }
@@ -1664,6 +1664,8 @@ async fn drain<W: AsyncWrite + Unpin>(
     // session changes.
     let mut model = report.model.clone();
     let mut provider = report.provider.clone();
+    // The served model a plain run last named on stderr.
+    let mut shown: Option<Text> = None;
 
     let mut buf = Vec::with_capacity(512);
     // Whether the start line has gone into a batch; it is written once, with
@@ -1749,15 +1751,29 @@ async fn drain<W: AsyncWrite + Unpin>(
                     // A plain run prints the answer at the end; JSON mode writes the
                     // text on its own line, so it copies nothing.
                     Event::TextDelta(text) if !json => keep_answer(&mut answer, text),
-                    Event::Usage(usage, _) => {
+                    Event::Usage(usage, notes) => {
                         context_tokens = crate::json::context_tokens(usage);
                         sum(&mut total, usage);
+                        // A plain run names a router's model on stderr when it
+                        // first shows and when it changes.
+                        if !json
+                            && let Some(served) =
+                                notes.as_ref().and_then(|notes| notes.served.as_ref())
+                            && shown.as_ref() != Some(served)
+                        {
+                            eprintln!("reagent: served by {served}");
+                            shown = Some(served.clone());
+                        }
                     }
                     // A `set` text may carry a `provider/` prefix, so the
                     // names come from the session, as the worker's lines do.
                     Event::Settings { .. } => {
                         if let Some(shared) = report.shared.as_ref() {
                             let (next_provider, next_model) = shared.names();
+                            // A new model names its router's model again.
+                            if model.as_deref() != Some(&*next_model) || provider != next_provider {
+                                shown = None;
+                            }
                             provider = next_provider;
                             model = Some(next_model);
                         }
@@ -1881,7 +1897,7 @@ fn priced(event: Event, billing: Option<Billing>) -> Event {
     // The clock is read only for an unpriced usage under a peak rule, not for
     // every text delta.
     let timed = billing.is_some_and(|billing| billing.peak.is_some())
-        && matches!(&event, Event::Usage(usage, _) if usage.cost.is_none());
+        && matches!(&event, Event::Usage(usage, ..) if usage.cost.is_none());
     priced_at(event, billing, if timed { now_secs() } else { 0 })
 }
 
@@ -1889,7 +1905,7 @@ fn priced(event: Event, billing: Option<Billing>) -> Event {
 /// peak windows. Chinese public holidays are off-peak and not modeled, so a
 /// holiday run shows the peak price.
 fn priced_at(event: Event, billing: Option<Billing>, at: u64) -> Event {
-    let Event::Usage(usage, limits) = &event else {
+    let Event::Usage(usage, notes) = &event else {
         return event;
     };
     let Some(billing) = billing.filter(|_| usage.cost.is_none()) else {
@@ -1898,7 +1914,7 @@ fn priced_at(event: Event, billing: Option<Billing>, at: u64) -> Event {
     let mut usage = *usage;
     let factor = billing.peak.map_or(1.0, |peak| peak.factor_at(at));
     usage.cost = Some(billing.price.cost(&usage) * factor);
-    Event::Usage(usage, limits.clone())
+    Event::Usage(usage, notes.clone())
 }
 
 /// Adds `delta` into the running `total`.
@@ -2435,6 +2451,9 @@ mod fake {
         /// stop, with no signature, text or tool call.
         #[serde(default)]
         max_tokens: bool,
+        /// The model a router served the reply with, sent before its text.
+        #[serde(default)]
+        served: Option<String>,
     }
 
     /// Token counts a reply reports to exercise the usage line.
@@ -2490,7 +2509,10 @@ mod fake {
                 StreamEvent::Stop(StopReason::MaxTokens),
             ];
         }
-        let mut events = Vec::with_capacity(reply.deltas.len() + reply.calls.len() * 3 + 3);
+        let mut events = Vec::with_capacity(reply.deltas.len() + reply.calls.len() * 3 + 4);
+        if let Some(served) = reply.served {
+            events.push(StreamEvent::Served(Text::from(served)));
+        }
         if !reply.text.is_empty() {
             events.push(StreamEvent::TextDelta(Text::from(reply.text)));
         }
@@ -4113,7 +4135,7 @@ mod tests {
             ..Usage::default()
         };
         let filled = priced(Event::Usage(own, None), Some(Billing { price, peak: None }));
-        assert!(matches!(&filled, Event::Usage(usage, _) if usage.cost == Some(0.5)));
+        assert!(matches!(&filled, Event::Usage(usage, ..) if usage.cost == Some(0.5)));
 
         let unpriced = Usage {
             input_tokens: 1000,
@@ -4124,7 +4146,7 @@ mod tests {
             Event::Usage(unpriced, None),
             Some(Billing { price, peak: None }),
         );
-        let Event::Usage(usage, _) = filled else {
+        let Event::Usage(usage, ..) = filled else {
             panic!("a usage event");
         };
         let cost = usage.cost.expect("a filled cost");
@@ -4146,7 +4168,7 @@ mod tests {
         };
         let billed = billing(Some(config), None, None).expect("a config price bills");
         let filled = priced_at(Event::Usage(usage, None), Some(billed), 439_200);
-        let Event::Usage(usage, _) = filled else {
+        let Event::Usage(usage, ..) = filled else {
             panic!("a usage event");
         };
         let cost = usage.cost.expect("a filled cost");
@@ -4213,7 +4235,7 @@ mod tests {
         let tuesday_two = 5 * 86_400 + 2 * 3_600;
         let billed = billing(None, Some(deepseek()), Some(&cached)).expect("a price");
         let doubled = priced_at(Event::Usage(usage, None), Some(billed), tuesday_two);
-        let Event::Usage(usage, _) = doubled else {
+        let Event::Usage(usage, ..) = doubled else {
             panic!("a usage event");
         };
         assert!(
@@ -4226,7 +4248,7 @@ mod tests {
             Some(billed),
             tuesday_two + 3 * 3_600,
         );
-        let Event::Usage(usage, _) = off else {
+        let Event::Usage(usage, ..) = off else {
             panic!("a usage event");
         };
         assert!(
@@ -4242,7 +4264,7 @@ mod tests {
         };
         let billed = billing(Some(config), Some(deepseek()), Some(&cached)).expect("a price");
         let filled = priced_at(Event::Usage(usage_again(), None), Some(billed), tuesday_two);
-        let Event::Usage(usage, _) = filled else {
+        let Event::Usage(usage, ..) = filled else {
             panic!("a usage event");
         };
         assert!(

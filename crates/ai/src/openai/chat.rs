@@ -226,16 +226,16 @@ impl Provider for OpenAiChat {
         })
         .try_flatten();
 
-        parse_stream(connect)
+        parse_stream(connect, request.model)
     }
 }
 
 /// Turns response bytes into events, with at most one error per stream.
-fn parse_stream<S>(connect: S) -> BoxStream<'static, Result<StreamEvent, Error>>
+fn parse_stream<S>(connect: S, model: &str) -> BoxStream<'static, Result<StreamEvent, Error>>
 where
     S: futures_util::Stream<Item = Result<Bytes, Error>> + Send + 'static,
 {
-    crate::openai::event_stream(connect, StreamParser::new())
+    crate::openai::event_stream(connect, StreamParser::for_model(model))
 }
 
 /// One message serialized in Chat Completions wire form, reusable across requests.
@@ -808,6 +808,9 @@ fn to_bytes(value: &impl Serialize) -> Bytes {
 /// when the stream ends; text and summary pieces merge into one item first.
 #[derive(Debug, Default)]
 pub struct StreamParser {
+    /// The model the request asked for. `None` turns the served model off.
+    asked: Option<Box<str>>,
+    served_sent: bool,
     usage: Option<Usage>,
     tool_ids: Vec<(u32, Text)>,
     reasoning_details: Vec<ReasoningDetail>,
@@ -820,6 +823,15 @@ impl StreamParser {
     /// Creates a parser at the start of a stream.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a parser for a request that asked for `model`. The first chunk
+    /// that names another model sends one [`StreamEvent::Served`].
+    pub fn for_model(model: &str) -> Self {
+        Self {
+            asked: Some(model.into()),
+            ..Self::default()
+        }
     }
 
     /// Feeds one SSE line and appends the events it carries to `out`.
@@ -866,6 +878,15 @@ impl StreamParser {
             return Err(Error::Protocol(message));
         }
 
+        if !self.served_sent
+            && let Some(asked) = &self.asked
+            && let Some(model) = chunk.model
+            && !model.as_str().is_empty()
+            && !same_model(asked, model.as_str())
+        {
+            self.served_sent = true;
+            out.push(StreamEvent::Served(model.into_text()));
+        }
         for choice in chunk.choices.into_choices() {
             let delta = choice.delta;
             if let Some(reasoning) = delta.reasoning_content.or(delta.reasoning)
@@ -1340,8 +1361,27 @@ fn data_of(line: &[u8]) -> Option<&[u8]> {
     (!rest.is_empty()).then_some(rest)
 }
 
+/// Whether `served` names the model that was `asked`: the same id, or the id
+/// and a date or build suffix, a `-` and then at least four digits that may
+/// hold more `-`, such as `gpt-4o-2024-08-06` for `gpt-4o`.
+fn same_model(asked: &str, served: &str) -> bool {
+    let Some(rest) = served.strip_prefix(asked) else {
+        return false;
+    };
+    let Some(suffix) = rest.strip_prefix('-') else {
+        return rest.is_empty();
+    };
+    suffix
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'-')
+        && suffix.bytes().filter(u8::is_ascii_digit).count() >= 4
+}
+
 #[derive(Deserialize)]
 struct Chunk<'a> {
+    /// The model that served the call, which a router names.
+    #[serde(default, borrow)]
+    model: Option<JsonStr<'a>>,
     #[serde(default, borrow)]
     choices: Choices<'a>,
     #[serde(default)]
@@ -1683,6 +1723,65 @@ mod tests {
         }
         parser.finish().expect("[DONE] was seen");
         events
+    }
+
+    #[test]
+    fn same_model_takes_a_date_suffix_and_nothing_else() {
+        assert!(same_model("gpt-4o", "gpt-4o"));
+        assert!(same_model("gpt-4o", "gpt-4o-2024-08-06"));
+        assert!(same_model("x", "x-20250101"));
+        assert!(same_model(
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017"
+        ));
+        assert!(!same_model("gpt-4o", "gpt-4o-mini"));
+        assert!(!same_model("claude-sonnet-4", "claude-sonnet-4-5"));
+        assert!(!same_model("x", "x-123"));
+        assert!(!same_model("x", "x-2024a"));
+        assert!(!same_model("x", "y"));
+    }
+
+    fn served_events(asked: &str, lines: &[&str]) -> Vec<StreamEvent> {
+        let mut parser = StreamParser::for_model(asked);
+        let mut events = Vec::new();
+        for line in lines {
+            events.extend(parse_line(&mut parser, line.as_bytes()));
+        }
+        events
+    }
+
+    #[test]
+    fn served_a_different_model_is_named_once() {
+        let events = served_events(
+            "openrouter/free",
+            &[
+                r#"data: {"model":"x/served","choices":[{"index":0,"delta":{"content":"a"}}]}"#,
+                r#"data: {"model":"x/served","choices":[{"index":0,"delta":{"content":"b"}}]}"#,
+            ],
+        );
+        let served: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event, StreamEvent::Served(_)))
+            .collect();
+        assert_eq!(served, vec![&StreamEvent::Served("x/served".into())]);
+    }
+
+    #[test]
+    fn served_the_asked_model_or_its_dated_name_is_not_named() {
+        let events = served_events(
+            "openrouter/free",
+            &[
+                r#"data: {"model":"openrouter/free","choices":[{"index":0,"delta":{"content":"a"}}]}"#,
+                r#"data: {"model":"","choices":[{"index":0,"delta":{"content":"b"}}]}"#,
+                r#"data: {"model":"openrouter/free-2026-11-01","choices":[{"index":0,"delta":{"content":"c"}}]}"#,
+            ],
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Served(_))),
+            "{events:?}"
+        );
     }
 
     /// The usage event one `data:` line carries, sent at `[DONE]`.
@@ -3159,7 +3258,7 @@ mod tests {
     #[test]
     fn a_transport_error_is_the_only_error() {
         let connect = futures_util::stream::iter([Err(Error::Http("refused".into()))]);
-        let items: Vec<_> = parse_stream(connect)
+        let items: Vec<_> = parse_stream(connect, "m")
             .collect::<Vec<_>>()
             .now_or_never()
             .unwrap();

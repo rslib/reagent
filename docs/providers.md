@@ -182,3 +182,14 @@ last turn leaves the field out.
 The Muse Code subscription login is not supported.
 Meta's terms, section 3.2, limit that credential to the Muse Code CLI, so a run
 needs a pay-as-you-go key from dev.meta.ai.
+
+## A router that picks the model
+
+A router such as `openrouter/free` sends each call to another model.
+On the chat wire, each stream chunk names the model that served the call.
+When that name differs from the model the request asked for, reagent keeps it for that reply only.
+The asked name followed by `-` and a date or build number of at least four digits, such as `gpt-4o-2024-08-06` for `gpt-4o`, counts as the same model.
+A name such as `gpt-4o-mini` does not.
+The `--json` usage line then has a `served` field with the name.
+A plain run prints `reagent: served by <model>` on stderr the first time and each time the name changes.
+The name is not written to the session.

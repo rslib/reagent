@@ -696,3 +696,44 @@ fn perf_list_allocates_one_block_per_model() {
         stats.total_blocks
     );
 }
+
+/// The one `Served` event of a reply adds one block: the model is read
+/// borrowed from each chunk, and every chunk after the first adds none.
+#[test]
+fn a_chat_reply_that_names_the_served_model_adds_one_block() {
+    let _guard = lock();
+    const CHUNKS: usize = 5;
+    let body = |model: &str| {
+        format!(
+            "data: {{{model}\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"x\"}},\"finish_reason\":null}}]}}\n\n"
+        )
+        .repeat(CHUNKS)
+            + "data: [DONE]\n\n"
+    };
+    let plain = chunks(&body(""));
+    let named = chunks(&body("\"model\":\"x/served\","));
+    let measure_for = |chunks: Vec<Bytes>| {
+        let profiler = Profiler::builder().testing().build();
+        let items = reagent_ai::fake::parse_chat_chunks_for("openrouter/free", chunks);
+        let stats = HeapStats::get();
+        drop(profiler);
+        (stats.total_blocks, items)
+    };
+    let (plain_blocks, plain_items) = measure_for(plain);
+    let (named_blocks, named_items) = measure_for(named);
+    let served = named_items
+        .iter()
+        .filter(|item| matches!(item, Ok(StreamEvent::Served(_))))
+        .count();
+    assert_eq!(served, 1, "one Served event per reply");
+    assert!(
+        !plain_items
+            .iter()
+            .any(|item| matches!(item, Ok(StreamEvent::Served(_))))
+    );
+    eprintln!("served: {named_blocks} blocks against {plain_blocks} without the model");
+    assert!(
+        named_blocks <= plain_blocks + 1,
+        "{named_blocks} blocks against {plain_blocks} without the model, over one Served block"
+    );
+}
