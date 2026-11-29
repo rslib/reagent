@@ -213,23 +213,27 @@ impl Error {
     ///
     /// `None` means the error is not retryable. `Some(None)` means it is
     /// retryable with no provider-mandated wait. `Some(Some(delay))` is a
-    /// retryable error that names a `retry-after` delay.
+    /// retryable error that names a `retry-after` delay, or, with no such
+    /// header, the reset of an exhausted limit its body names.
     pub fn retry_hint(&self) -> Option<Option<std::time::Duration>> {
-        fn wait(retry: &Retry) -> Option<Option<std::time::Duration>> {
-            Some(retry.wait_ms.map(std::time::Duration::from_millis))
-        }
         match self {
             // A transport error, before the reply or in the middle of it. The
             // loop records a turn only once its stream ends, so a retry never
             // sends a half reply again.
             Error::Http(_) => Some(None),
-            Error::Status { code, retry, .. } => {
+            Error::Status { code, body, retry } => {
+                let wait = || {
+                    retry
+                        .wait_ms
+                        .or_else(|| body_reset_ms(body, now_ms))
+                        .map(std::time::Duration::from_millis)
+                };
                 // The provider's own verdict overrides the status rule.
                 if let Some(should) = retry.should {
-                    return should.then(|| wait(retry)).flatten();
+                    return should.then(wait);
                 }
                 let retryable = matches!(code, 408 | 409 | 429) || *code >= 500;
-                retryable.then(|| wait(retry)).flatten()
+                retryable.then(wait)
             }
             Error::Json(_) => None,
             Error::Transient(_) => Some(None),
@@ -255,29 +259,166 @@ enum ErrorField<'a> {
     Object {
         #[serde(borrow)]
         message: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        metadata: Option<Shaped<Metadata<'a>>>,
     },
     /// The message itself.
     Text(#[serde(borrow)] Cow<'a, str>),
 }
 
-/// The message of a provider error body, else the body as it is.
+/// OpenRouter's `error.metadata`: the upstream provider and its own error,
+/// or the headers of an OpenRouter limit, such as the free models' daily cap.
+#[derive(serde::Deserialize)]
+struct Metadata<'a> {
+    #[serde(borrow, default)]
+    provider_name: Option<Loose<'a>>,
+    #[serde(borrow, default)]
+    raw: Option<Loose<'a>>,
+    #[serde(borrow, default)]
+    headers: Option<Shaped<LimitHeaders<'a>>>,
+}
+
+/// An object of the shape `T`, or anything else, so an odd shape never fails
+/// the whole body.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Shaped<T> {
+    Shape(T),
+    Other(serde::de::IgnoredAny),
+}
+
+impl<T> Shaped<T> {
+    fn shape(self) -> Option<T> {
+        match self {
+            Shaped::Shape(shape) => Some(shape),
+            Shaped::Other(_) => None,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct LimitHeaders<'a> {
+    #[serde(rename = "X-RateLimit-Remaining", borrow, default)]
+    remaining: Option<Loose<'a>>,
+    #[serde(rename = "X-RateLimit-Reset", borrow, default)]
+    reset: Option<Loose<'a>>,
+}
+
+/// A field that is a string, a number or anything else, so an odd shape
+/// never fails the whole body.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Loose<'a> {
+    Text(#[serde(borrow)] Cow<'a, str>),
+    Number(u64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl Loose<'_> {
+    /// The text, trimmed, when it is text and not empty.
+    fn text(&self) -> Option<&str> {
+        match self {
+            Loose::Text(text) => Some(text.trim()).filter(|text| !text.is_empty()),
+            _ => None,
+        }
+    }
+
+    fn number(&self) -> Option<u64> {
+        match self {
+            Loose::Text(text) => text.trim().parse().ok(),
+            Loose::Number(number) => Some(*number),
+            Loose::Other(_) => None,
+        }
+    }
+}
+
+/// The longest upstream error kept in a status message.
+const RAW_BYTES: usize = 300;
+
+/// The message of a provider error body, else the body as it is. An
+/// OpenRouter body also names the upstream provider and its own error, which
+/// say more than OpenRouter's "Provider returned error".
 fn status_message(body: &str) -> Cow<'_, str> {
     let Ok(ErrorBody { error, message }) = serde_json::from_str::<ErrorBody<'_>>(body) else {
         return Cow::Borrowed(body);
     };
-    let error = error.map(|error| match error {
-        ErrorField::Object { message } => message,
-        ErrorField::Text(text) => Some(text),
-    });
-    let message = match error.flatten().or(message) {
+    let (error, metadata) = match error {
+        Some(ErrorField::Object { message, metadata }) => (message, metadata),
+        Some(ErrorField::Text(text)) => (Some(text), None),
+        None => (None, None),
+    };
+    let message = match error.or(message) {
         Some(Cow::Borrowed(text)) => Cow::Borrowed(text.trim()),
         Some(Cow::Owned(text)) => Cow::Owned(text.trim().to_string()),
-        None => Cow::Borrowed(body),
+        None => return Cow::Borrowed(body),
     };
     if message.is_empty() {
         return Cow::Borrowed(body);
     }
-    message
+    let Some(Metadata {
+        provider_name, raw, ..
+    }) = metadata.and_then(Shaped::shape)
+    else {
+        return message;
+    };
+    let provider = provider_name.as_ref().and_then(Loose::text);
+    // The upstream error may be a whole JSON body or a trace: it is cut, and
+    // its line breaks are spaces, so the status stays one line.
+    let raw = raw.as_ref().and_then(Loose::text).map(|text| {
+        let cut = &text[..text.floor_char_boundary(RAW_BYTES)];
+        let more = if cut.len() < text.len() { "..." } else { "" };
+        let cut: Cow<'_, str> = match cut.contains(['\n', '\r']) {
+            true => Cow::Owned(cut.split_whitespace().collect::<Vec<_>>().join(" ")),
+            false => Cow::Borrowed(cut),
+        };
+        format!("{cut}{more}")
+    });
+    match (provider, raw) {
+        (None, None) => message,
+        (Some(provider), None) => Cow::Owned(format!("{message} ({provider})")),
+        (Some(provider), Some(raw)) => Cow::Owned(format!("{message} ({provider}: {raw})")),
+        (None, Some(raw)) => Cow::Owned(format!("{message} ({raw})")),
+    }
+}
+
+/// Milliseconds until an exhausted OpenRouter limit resets, read from the
+/// `error.metadata.headers` of its body: `X-RateLimit-Remaining` 0 and
+/// `X-RateLimit-Reset` in Unix milliseconds. `None` when the body names no
+/// exhausted limit.
+/// The clock is read only for a body that names one.
+fn body_reset_ms(body: &str, now_ms: impl FnOnce() -> u64) -> Option<u64> {
+    let ErrorBody {
+        error:
+            Some(ErrorField::Object {
+                metadata: Some(metadata),
+                ..
+            }),
+        ..
+    } = serde_json::from_str::<ErrorBody<'_>>(body).ok()?
+    else {
+        return None;
+    };
+    let metadata = metadata.shape()?;
+    // Only OpenRouter's own limit: a retry may go to another upstream.
+    if metadata
+        .provider_name
+        .as_ref()
+        .and_then(Loose::text)
+        .is_some()
+    {
+        return None;
+    }
+    let headers = metadata.headers?.shape()?;
+    if headers.remaining?.number()? != 0 {
+        return None;
+    }
+    Some(headers.reset?.number()?.saturating_sub(now_ms()))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 impl std::fmt::Display for Error {
@@ -606,6 +747,116 @@ mod tests {
         assert_eq!(
             status_body("upstream timed out"),
             "provider status 400: upstream timed out"
+        );
+    }
+
+    #[test]
+    fn status_message_names_the_upstream_cause() {
+        let body = r#"{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"glm-4.5-air:free is temporarily rate-limited upstream. Please retry shortly.","provider_name":"Z.AI"}},"user_id":"u"}"#;
+        assert_eq!(
+            status_body(body),
+            "provider status 400: Provider returned error \
+             (Z.AI: glm-4.5-air:free is temporarily rate-limited upstream. Please retry shortly.)"
+        );
+        let body = r#"{"error":{"message":"Provider returned error","metadata":{"provider_name":"Chutes","raw":{"x":1}}}}"#;
+        assert_eq!(
+            status_body(body),
+            "provider status 400: Provider returned error (Chutes)",
+            "a raw that is not text is left out"
+        );
+        for (odd, kept) in [
+            (r#"{"error":{"message":"x","metadata":"str"}}"#, "x"),
+            (
+                r#"{"error":{"message":"x","metadata":{"provider_name":123}}}"#,
+                "x",
+            ),
+            (
+                r#"{"error":{"message":"x","metadata":{"headers":[]}}}"#,
+                "x",
+            ),
+            (
+                r#"{"error":{"message":null,"metadata":{"provider_name":"P"}}}"#,
+                r#"{"error":{"message":null,"metadata":{"provider_name":"P"}}}"#,
+            ),
+        ] {
+            assert_eq!(
+                status_body(odd),
+                format!("provider status 400: {kept}"),
+                "an odd metadata shape keeps the message"
+            );
+        }
+        let body = r#"{"error":{"message":"m","metadata":{"raw":"line one\n  line \"two\""}}}"#;
+        assert_eq!(
+            status_body(body),
+            r#"provider status 400: m (line one line "two")"#,
+            "a raw with no provider, escapes and a line break"
+        );
+        let long = "é".repeat(400);
+        let body = format!(r#"{{"error":{{"message":"m","metadata":{{"raw":"{long}"}}}}}}"#);
+        let text = status_body(&body);
+        assert!(text.ends_with("...)"), "{text}");
+        assert!(text.len() < 400, "{}", text.len());
+    }
+
+    #[test]
+    fn retry_hint_reads_an_exhausted_limit_from_the_body() {
+        let body = r#"{"error":{"message":"Rate limit exceeded: free-models-per-day","code":429,"metadata":{"headers":{"X-RateLimit-Limit":"50","X-RateLimit-Remaining":"0","X-RateLimit-Reset":"1741305600000"},"provider_name":null}}}"#;
+        assert_eq!(body_reset_ms(body, || 1_741_305_000_000), Some(600_000));
+        assert_eq!(
+            body_reset_ms(body, || 1_741_306_000_000),
+            Some(0),
+            "a past reset"
+        );
+        let left = body.replace(
+            r#""X-RateLimit-Remaining":"0""#,
+            r#""X-RateLimit-Remaining":"3""#,
+        );
+        let clock = || panic!("no clock for a limit with calls left");
+        assert_eq!(body_reset_ms(&left, clock), None, "a limit with calls left");
+        let upstream = body.replace(r#""provider_name":null"#, r#""provider_name":"Chutes""#);
+        assert_eq!(body_reset_ms(&upstream, || 0), None, "an upstream limit");
+        let numbers = r#"{"error":{"message":"m","metadata":{"headers":{"X-RateLimit-Remaining":0,"X-RateLimit-Reset":5000}}}}"#;
+        assert_eq!(
+            body_reset_ms(numbers, || 1000),
+            Some(4000),
+            "unquoted numbers"
+        );
+        for odd in [
+            "{}",
+            r#"{"error":{"message":"m","metadata":"text"}}"#,
+            r#"{"error":{"message":"m","metadata":{"headers":[]}}}"#,
+        ] {
+            assert_eq!(
+                body_reset_ms(odd, || panic!("no clock for {odd}")),
+                None,
+                "{odd}"
+            );
+        }
+
+        let reset = now_ms() + 8 * 3600 * 1000;
+        let body = body.replace("1741305600000", &reset.to_string());
+        let error = Error::Status {
+            code: 429,
+            body,
+            retry: Retry::default(),
+        };
+        let wait = error.retry_hint().flatten().expect("a wait");
+        assert!(wait > Duration::from_secs(7 * 3600), "{wait:?}");
+        let Error::Status { body, .. } = &error else {
+            unreachable!("a status error")
+        };
+        let header = Error::Status {
+            code: 429,
+            body: body.clone(),
+            retry: Retry {
+                should: None,
+                wait_ms: Some(2000),
+            },
+        };
+        assert_eq!(
+            header.retry_hint(),
+            Some(Some(Duration::from_secs(2))),
+            "a retry-after header wins"
         );
     }
 
