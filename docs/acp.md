@@ -66,6 +66,8 @@ of `session/new`, and this agent passes each of them to its worker as one
   worker runs, and its options are the models the model sheet of the terminal
   UI lists for the session's folder: the recent ones, then the models of each
   provider that can sign in. An editor may set a model that is not listed.
+  The global config or a profile can make the list short, because some
+  clients keep only part of a long one (see "The model list" below).
 - `thought_level`, of category `thought_level`: its `currentValue` is the
   reasoning level the worker sends, and `off` for a session that sends none.
   Its options are the levels the current model takes, from the models cache,
@@ -163,6 +165,23 @@ The prompt answers one of the v1 stop reasons:
 
 A run that ends at its turn limit, or one the model stopped at its token cap, may
 leave the task unfinished, and the stop reason says so.
+
+## The model list
+
+A provider with a large catalog, such as openrouter, can make the `model`
+list hundreds of models long, and some clients keep only part of it.
+`[acp] providers` in the global config or a profile lists only the models of
+the providers it names, in its order, with their recent models first:
+
+```toml
+[acp]
+providers = ["commandcode", "opencode-go", "freeinference", "synthetic", "mistral"]
+```
+
+A name that no provider with a key or a login has is left out. Without the
+table, every provider that can sign in is listed. A repo's
+`.reagent/config.toml` may not set it. The terminal UI's model sheet always
+lists every provider.
 
 ## Sessions
 
