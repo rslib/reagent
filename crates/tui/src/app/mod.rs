@@ -2887,7 +2887,12 @@ impl App {
         // selection. `NO_COLOR` makes it the no-color theme at once.
         let look = Look::resolve(
             crate::theme::Mode::Terminal,
-            Depth::from_env(),
+            // Tests draw the same frames whatever `TERM` the run has.
+            if cfg!(test) {
+                Depth::TrueColor
+            } else {
+                Depth::from_env()
+            },
             Overrides::default(),
             crate::theme::Flags::from_env().color,
             &mut screen,
