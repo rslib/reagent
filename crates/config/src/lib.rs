@@ -747,6 +747,35 @@ fn load_profile(name: &str) -> Result<Layer, String> {
     }
 }
 
+/// The names of the profiles in the global folder, sorted: each
+/// `profiles/<name>.toml` whose name is a valid one. A `<name>.mcp.toml`
+/// holds the servers of a profile, and its dot leaves it out.
+pub fn profiles() -> Vec<String> {
+    global_dir()
+        .map(|dir| profiles_in(&dir.join("profiles")))
+        .unwrap_or_default()
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the caller runs it on the blocking pool"
+)]
+fn profiles_in(folder: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let name = name.strip_suffix(".toml")?;
+            valid_name(name).then(|| name.to_string())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 /// The error a list that mixes plain names and `+name`/`-name` edits gets.
 pub const LIST_MIXED: &str = "a list takes plain names or +name/-name edits, not both";
 
@@ -1859,6 +1888,23 @@ mod tests {
             error,
             format!("no profile work in {}/profiles", dir.path().display())
         );
+    }
+
+    #[test]
+    fn profiles_lists_the_profile_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let folder = dir.path().join("profiles");
+        assert!(profiles_in(&folder).is_empty(), "no folder, no profiles");
+        for name in [
+            "work.toml",
+            "home.toml",
+            "work.mcp.toml",
+            "-bad.toml",
+            "notes.txt",
+        ] {
+            write(&folder, name, "");
+        }
+        assert_eq!(profiles_in(&folder), ["home", "work"]);
     }
 
     #[test]
