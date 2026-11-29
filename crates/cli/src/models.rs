@@ -21,15 +21,16 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(base.join("reagent").join("models"))
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-fn age(seconds: u64) -> String {
+pub(crate) fn age(seconds: u64) -> String {
     match seconds {
-        0..3600 => format!("{} min ago", seconds / 60),
+        0..60 => "just now".to_string(),
+        60..3600 => format!("{} min ago", seconds / 60),
         3600..86_400 => format!("{} h ago", seconds / 3600),
         _ => format!("{} d ago", seconds / 86_400),
     }
@@ -257,6 +258,7 @@ async fn fetch(
     }
     let cache = Cache {
         fetched_at: now(),
+        failed_at: None,
         models,
     };
     if let Some(dir) = dir
@@ -290,6 +292,15 @@ async fn list(
                     target.name,
                     age(now.saturating_sub(cache.fetched_at))
                 );
+                let cache = Cache {
+                    failed_at: Some(now),
+                    ..cache
+                };
+                if let Some(dir) = dir
+                    && let Err(error) = catalog::write(dir, &target.name, &cache)
+                {
+                    eprintln!("reagent: {}: cannot write the cache: {error}", target.name);
+                }
                 cache
             }
         },

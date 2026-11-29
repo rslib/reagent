@@ -4022,6 +4022,7 @@ mod tests {
         };
         let cache = reagent_ai::catalog::Cache {
             fetched_at: 1,
+            failed_at: None,
             models: vec![entry("m", Some(128_000)), entry("n", None)],
         };
         reagent_ai::catalog::write(dir, "fi", &cache).expect("writes the cache");
@@ -4050,6 +4051,7 @@ mod tests {
         };
         let cache = Cache {
             fetched_at: 1,
+            failed_at: None,
             models: vec![Entry {
                 id: "m".into(),
                 context_window: Some(128_000),

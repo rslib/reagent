@@ -258,10 +258,18 @@ fn models_in(
         let Some(note) = note_of(name, table, saved, set) else {
             continue;
         };
+        let (models, failed_at) = cache.map_or_else(Default::default, |dir| entries_in(dir, name));
+        let note = match failed_at {
+            Some(at) => Arc::from(format!(
+                "{note}, list failed {}",
+                crate::models::age(crate::models::now().saturating_sub(at))
+            )),
+            None => note,
+        };
         providers.push(Provider {
             name: Arc::from(name),
             note,
-            models: cache.map_or_else(Vec::new, |dir| entries_in(dir, name)),
+            models,
         });
     }
     Models {
@@ -319,12 +327,13 @@ fn preset<'a>(name: &'a str, table: &'a Table) -> Option<&'static reagent_ai::Pr
 }
 
 /// The models the cache of `name` lists, with the window and the price of
-/// each. The cache prices a token; the sheet shows a million of them.
-fn entries_in(dir: &Path, name: &str) -> Vec<Model> {
+/// each, and when its last fetch failed. The cache prices a token; the sheet
+/// shows a million of them.
+fn entries_in(dir: &Path, name: &str) -> (Vec<Model>, Option<u64>) {
     let Some(cache) = reagent_ai::catalog::read(dir, name) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    cache
+    let models = cache
         .models
         .into_iter()
         .map(|entry| Model {
@@ -335,7 +344,8 @@ fn entries_in(dir: &Path, name: &str) -> Vec<Model> {
                 .map(|price| (price.input * MILLION, price.output * MILLION)),
             reasoning: entry.reasoning,
         })
-        .collect()
+        .collect();
+    (models, cache.failed_at)
 }
 
 /// The distinct `provider/model` of the sessions in `folder`, newest first, at
@@ -427,6 +437,7 @@ mod tests {
             "paid",
             &Cache {
                 fetched_at: 1,
+                failed_at: None,
                 models: vec![entry],
             },
         )
@@ -581,6 +592,26 @@ mod tests {
         assert!(models.providers[2].models.is_empty(), "no cache, no model");
     }
 
+    #[test]
+    fn models_tui_host_marks_a_provider_whose_list_failed() {
+        let cache_dir = tempfile::tempdir().expect("temp dir");
+        cache(cache_dir.path());
+        let mut marked = reagent_ai::catalog::read(cache_dir.path(), "paid").expect("reads");
+        marked.failed_at = Some(crate::models::now().saturating_sub(2 * 3600));
+        reagent_ai::catalog::write(cache_dir.path(), "paid", &marked).expect("writes");
+
+        let (logins, keys) = (logins(), Keys::default());
+        let saved = Saved {
+            logins: &logins,
+            keys: &keys,
+        };
+        let models = models_in(&settings(), &saved, &env, Some(cache_dir.path()), None);
+        let note = &*models.providers[1].note;
+        assert_eq!(note, "key from config, list failed 2 h ago");
+        assert_eq!(models.providers[1].models.len(), 1, "the models stay");
+        assert_eq!(&*models.providers[0].note, "logged in");
+    }
+
     /// The model list of the TUI carries the reasoning plan of the cache, so the
     /// level sheet lists the words of the model the session runs.
     #[test]
@@ -613,6 +644,7 @@ mod tests {
             "paid",
             &Cache {
                 fetched_at: 1,
+                failed_at: None,
                 models: vec![entry],
             },
         )

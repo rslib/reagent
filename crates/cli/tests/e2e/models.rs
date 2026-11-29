@@ -318,6 +318,41 @@ async fn models_a_failed_refresh_falls_back_to_the_stale_cache() {
 }
 
 #[tokio::test]
+async fn models_a_failed_refresh_marks_the_cache_and_a_good_one_clears_it() {
+    let stale = now() - 3 * 24 * 60 * 60;
+    let (bad, _bad_requests) = serve("500 Internal Server Error", "{}").await;
+    let failing = Home::new(&bad).await;
+    failing.write_cache(stale, &["z"]).await;
+    let before = now();
+    let output = failing.run(&["models"]).await;
+    assert!(output.status.success(), "stderr {}", stderr(&output));
+    let text = tokio::fs::read_to_string(failing.cache_file())
+        .await
+        .expect("the cache exists");
+    let cache: serde_json::Value = serde_json::from_str(&text).expect("the cache is JSON");
+    assert_eq!(cache["fetched_at"], stale, "{text}");
+    assert_eq!(cache["models"][0]["id"], "z", "{text}");
+    let failed_at = cache["failed_at"].as_u64().expect("failed_at is set");
+    assert!(failed_at >= before, "{text}");
+
+    let (good, _good_requests) = serve("200 OK", LIST).await;
+    let working = Home::new(&good).await;
+    let file = working.cache_file();
+    tokio::fs::create_dir_all(file.parent().expect("a parent"))
+        .await
+        .expect("cache dir");
+    tokio::fs::write(&file, &text)
+        .await
+        .expect("copy the cache");
+    let output = working.run(&["models"]).await;
+    assert_eq!(stdout(&output), "fi/a\nfi/b\n");
+    let text = tokio::fs::read_to_string(&file)
+        .await
+        .expect("the cache exists");
+    assert!(!text.contains("failed_at"), "{text}");
+}
+
+#[tokio::test]
 async fn models_a_missing_key_names_the_variable() {
     let (base, _requests) = serve("200 OK", LIST).await;
     let home = Home::new(&base).await;

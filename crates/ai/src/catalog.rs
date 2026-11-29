@@ -102,6 +102,9 @@ pub struct Cache {
     pub fetched_at: u64,
     /// The listed models.
     pub models: Vec<Entry>,
+    /// When the last fetch failed, in Unix seconds. A good fetch clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_at: Option<u64>,
 }
 
 impl Cache {
@@ -438,6 +441,7 @@ mod tests {
         let dir = temp.path();
         let cache = Cache {
             fetched_at: 1_700_000_000,
+            failed_at: None,
             models: vec![Entry {
                 id: "m".into(),
                 context_window: Some(8000),
@@ -459,9 +463,29 @@ mod tests {
     }
 
     #[test]
+    fn catalog_an_old_cache_has_no_failed_at() {
+        let cache: Cache = serde_json::from_str(r#"{"fetched_at":5,"models":[]}"#).expect("reads");
+        assert_eq!(cache.failed_at, None);
+        let bytes = serde_json::to_string(&cache).expect("writes");
+        assert!(!bytes.contains("failed_at"), "{bytes}");
+        let marked = Cache {
+            failed_at: Some(9),
+            ..cache
+        };
+        let bytes = serde_json::to_string(&marked).expect("writes");
+        assert_eq!(
+            serde_json::from_str::<Cache>(&bytes)
+                .expect("reads")
+                .failed_at,
+            Some(9)
+        );
+    }
+
+    #[test]
     fn catalog_cache_is_fresh_for_a_day() {
         let cache = Cache {
             fetched_at: 1000,
+            failed_at: None,
             models: Vec::new(),
         };
         assert!(cache.is_fresh(1000 + FRESH_SECS - 1));
@@ -524,6 +548,7 @@ mod tests {
         let dir = temp.path();
         let cache = Cache {
             fetched_at: 1,
+            failed_at: None,
             models: vec![bare(
                 "m",
                 Some(Reasoning {

@@ -16,6 +16,7 @@ A preset whose key comes from the environment is read from that variable, so a
 run with `MISTRAL_API_KEY` set needs no table at all.
 `reagent models` lists what a provider serves, and `reagent login <provider>`
 saves the login of a provider that has one.
+When the last fetch of a provider failed, the model sheet of the TUI adds `list failed` and its age to the row of that provider.
 
 ## Keys in auth.toml
 
