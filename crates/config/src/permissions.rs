@@ -14,7 +14,7 @@ use reagent_util::path::normalize;
 use serde::Deserialize;
 
 use crate::Layer;
-use crate::glob::wildmatch;
+use crate::glob::{glob_any, wildmatch};
 use crate::shell;
 
 /// The `[permissions]` table of one config file, as written.
@@ -1166,33 +1166,6 @@ pub(crate) fn parse_rule(kind: Kind, text: &str, file: &Arc<str>) -> Result<Rule
         text: Arc::from(text),
         file: Arc::clone(file),
     })
-}
-
-/// A glob where `*` matches any run of characters, `/` included, and `?`
-/// one character.
-fn glob_any(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0, 0);
-    let (mut star, mut mark) = (None, 0);
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
-            star = Some(p);
-            mark = t;
-            p += 1;
-        } else if let Some(at) = star {
-            p = at + 1;
-            mark += 1;
-            t = mark;
-        } else {
-            return false;
-        }
-    }
-    while p < pattern.len() && pattern[p] == b'*' {
-        p += 1;
-    }
-    p == pattern.len()
 }
 
 #[cfg(test)]

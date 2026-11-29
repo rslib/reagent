@@ -5,8 +5,9 @@
 //! that ignores the variables gets no network at all.
 //!
 //! It speaks HTTP `CONNECT`, plain HTTP with an absolute URI, and SOCKS5 with
-//! no auth. It allows a target only when its `host:port` is one of the
-//! entries, and it resolves a name itself at connect time.
+//! no auth. It allows a target only when an allow entry names its
+//! `host:port` and no deny entry does, and it resolves a name itself at
+//! connect time.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -23,7 +24,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use reagent_config::Host;
+use reagent_config::{Host, reaches as allowed};
 
 /// The longest request head the proxy reads.
 const HEAD_LIMIT: usize = 8 * 1024;
@@ -289,7 +290,8 @@ where
             let length = length[0] as usize;
             read_exact(&mut client, &mut name[..length]).await?;
             match std::str::from_utf8(&name[..length]) {
-                Ok(name) => name.to_string(),
+                // A client may send an IPv6 literal in brackets, as a URL has it.
+                Ok(name) => unbracket(name).to_string(),
                 Err(_) => return socks_reply(&mut client, 0x08).await,
             }
         }
@@ -454,10 +456,7 @@ fn absolute(uri: &str) -> Option<(&str, u16, &str)> {
         None => target.contains(':'),
     };
     if !has_port {
-        let host = target
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .unwrap_or(target);
+        let host = unbracket(target);
         return (!host.is_empty()).then_some((host, 80, path));
     }
     let (host, port) = authority(target)?;
@@ -487,17 +486,11 @@ fn origin_form(method: &str, path: &str, version: &str, headers: &[u8]) -> Vec<u
     out
 }
 
-/// Whether `host:port` is one of the entries. The host is compared without
-/// case, and an IP literal is compared as an address.
-fn allowed(hosts: &[Host], host: &str, port: u16) -> bool {
-    let wanted = host.parse::<IpAddr>().ok();
-    hosts.iter().any(|entry| {
-        entry.port() == port
-            && match (wanted, entry.host().parse::<IpAddr>().ok()) {
-                (Some(wanted), Some(listed)) => wanted == listed,
-                _ => entry.host().eq_ignore_ascii_case(host),
-            }
-    })
+/// `host` without one pair of brackets, the way a URL writes an IPv6 literal.
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 #[cfg(test)]
@@ -584,6 +577,38 @@ mod tests {
         assert!(
             text.contains("reagent sandbox: 127.0.0.1:1 is not in sandbox.network"),
             "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_list_proxy_a_deny_entry_wins_over_every_host() {
+        let target = echo().await;
+        let entries = ["*:*", "!127.0.0.1:*"].map(|text| Host::parse(text).expect("an entry"));
+        let proxy = Proxy::start(&entries).await.expect("starts");
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.port()))
+            .await
+            .expect("connects");
+        let request = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: x\r\n\r\n",
+            target.port()
+        );
+        client.write_all(request.as_bytes()).await.expect("writes");
+        let text = answer(&mut client).await;
+        assert!(text.starts_with("HTTP/1.1 403 Forbidden"), "{text}");
+
+        let open = Proxy::start(&entries[..1]).await.expect("starts");
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, open.port()))
+            .await
+            .expect("connects");
+        client.write_all(request.as_bytes()).await.expect("writes");
+        let mut established = [0u8; 39];
+        client
+            .read_exact(&mut established)
+            .await
+            .expect("the established line");
+        assert_eq!(
+            &established[..],
+            b"HTTP/1.1 200 Connection established\r\n\r\n"
         );
     }
 
@@ -722,6 +747,10 @@ mod tests {
                 request.push(0x01);
                 request.extend_from_slice(&[*a, *b, *c, *d]);
             }
+            address if address.len() == 16 => {
+                request.push(0x04);
+                request.extend_from_slice(address);
+            }
             name => {
                 request.push(0x03);
                 request.push(name.len() as u8);
@@ -758,6 +787,32 @@ mod tests {
             socks_connect(&proxy, &[127, 0, 0, 1], 1).await,
             0x02,
             "a port that is not listed"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_list_proxy_socks5_a_deny_entry_wins() {
+        let target = echo().await;
+        let entries =
+            ["*:*", "!local*:*", "!127.0.0.1:*"].map(|text| Host::parse(text).expect("an entry"));
+        let proxy = Proxy::start(&entries).await.expect("starts");
+        for host in [
+            &b"localhost"[..],
+            b"LOCALHOST.",
+            &[127, 0, 0, 1],
+            b"[127.0.0.1]",
+        ] {
+            assert_eq!(
+                socks_connect(&proxy, host, target.port()).await,
+                0x02,
+                "{host:?}"
+            );
+        }
+        let mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+        assert_eq!(socks_connect(&proxy, &mapped, target.port()).await, 0x02);
+        assert_eq!(
+            socks_connect(&proxy, b"2130706433", target.port()).await,
+            0x02
         );
     }
 

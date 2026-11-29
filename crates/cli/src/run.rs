@@ -2628,11 +2628,9 @@ fn launcher(
                     .into_owned(),
             );
         }
-        for host in &args.network_hosts {
-            if host.is_loopback() {
-                helper.push("--net-local".into());
-                helper.push(host.port().to_string());
-            }
+        for port in local_ports(&args.network_hosts) {
+            helper.push("--net-local".into());
+            helper.push(port.to_string());
         }
     }
     Ok(Some(Launcher {
@@ -2655,6 +2653,17 @@ async fn proxy_for(args: &Args) -> Result<Option<Proxy>, String> {
     Proxy::start(hosts).await.map(Some).map_err(|error| {
         format!("the sandbox network proxy could not start on 127.0.0.1 ({error})")
     })
+}
+
+/// The loopback ports a host list lets a command reach without the proxy.
+/// The sandbox opens such a port on every loopback address, so a deny entry
+/// for any of them keeps the port behind the proxy.
+fn local_ports(hosts: &[reagent_config::Host]) -> impl Iterator<Item = u16> + '_ {
+    hosts
+        .iter()
+        .filter(|host| host.is_loopback())
+        .filter_map(reagent_config::Host::port)
+        .filter(|port| !hosts.iter().any(|entry| entry.denies_loopback(*port)))
 }
 
 /// The hosts the proxy serves. macOS holds them: its profile allows the proxy
@@ -3538,6 +3547,26 @@ mod tests {
         let hosts = [reagent_config::Host::parse("github.com:443").expect("an entry")];
         assert_eq!(proxy_hosts(&hosts).len(), 1);
         assert!(proxy_hosts(&[]).is_empty());
+    }
+
+    #[test]
+    fn host_list_a_deny_entry_closes_a_direct_loopback_port() {
+        let hosts = |texts: &[&str]| -> Vec<reagent_config::Host> {
+            texts
+                .iter()
+                .map(|text| reagent_config::Host::parse(text).expect("an entry"))
+                .collect()
+        };
+        let open = hosts(&["127.0.0.1:8080", "localhost:9000", "devbox:22"]);
+        assert_eq!(local_ports(&open).collect::<Vec<_>>(), [8080, 9000]);
+        for denied in [
+            &["127.0.0.1:8080", "!127.0.0.1:*"][..],
+            &["localhost:8080", "![::1]:8080"][..],
+            &["127.0.0.1:*", "localhost:8080", "!localhost:8080"][..],
+            &["127.0.0.1:8080", "!127.0.0.2:8080"][..],
+        ] {
+            assert_eq!(local_ports(&hosts(denied)).count(), 0, "{denied:?}");
+        }
     }
 
     /// A host list is a fence the user asked for, so `auto` never drops it:

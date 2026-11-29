@@ -42,8 +42,35 @@ Write an IPv6 host in brackets: `"[::1]:8080"`.
 Each entry is checked when the config loads, and a wrong entry is a config error that names it.
 An empty list is no network.
 
-Only allow entries exist.
-There is no `!host:port` form and no deny list.
+A host may hold `*` and `?` globs, and a port may be `*` for every port.
+`*` matches any run of characters, dots included, so `corona*` matches `corona`, `corona212` and `corona.llnl.gov`.
+`?` matches one character, a dot too, so a `?` in a host is a glob and no longer a plain character.
+A glob compares text, so `*` also matches an IP literal and `10.1.*` matches `10.1.2.3` but not `010.1.2.3`.
+`*.llnl.gov` does not match `llnl.gov` itself, so list both when you mean both.
+
+An entry with a `!` in front denies.
+A deny entry wins over every allow entry, whatever the order.
+So this denies three groups of hosts and allows the rest:
+
+```toml
+network = ["*:*", "!*.llnl.gov:*", "!corona*:*", "!tuolumne*:*"]
+```
+
+A list of only `!` entries allows nothing, so it is a config error.
+`*:*` is not `network = true`: every connection still goes through the proxy, so a program that ignores the proxy variables gets no network.
+
+An IP entry compares as an address, so `!10.1.2.3:*` also denies `::ffff:10.1.2.3`.
+A deny entry for a loopback host, such as `!localhost:8080`, also keeps that port behind the proxy, so it is no longer reached directly.
+While the list holds a deny entry, the proxy refuses a target that the resolver may read as an address in another spelling, such as `167838211`, `0x0a010203`, `10.1.515` or `fe80::1%en0`.
+
+A deny entry matches the name a program asks the proxy for, not the address the name resolves to.
+These still pass a deny entry:
+
+- An IP literal, such as `ssh 10.1.2.3`, unless an entry names that IP.
+- A name that resolves to a denied host, such as an alias in `/etc/hosts` or a CNAME, unless the entry names that name too.
+- A short name that `ssh` or the resolver expands, such as `corona1` for `*.llnl.gov`.
+
+So deny the names, the short names and the addresses you mean to keep out.
 
 ### How a host list works
 
@@ -59,9 +86,9 @@ The proxy speaks three protocols:
 - Plain HTTP with an absolute URI, which the proxy forwards in origin form.
 - SOCKS5 with no auth and the `CONNECT` command, for `ssh` and other tools.
 
-A target is allowed only when its `host:port` is one of the entries.
-The host is compared without case.
-An IP literal is compared as an address.
+A target is allowed only when an allow entry names its `host:port` and no deny entry does.
+The host is compared without case and without a trailing dot.
+An IP literal is compared as an address with an IP entry.
 
 A target that is not in the list is refused: HTTP answers `403 Forbidden` with the text `reagent sandbox: <host:port> is not in sandbox.network`, and SOCKS5 answers `0x02`.
 The run prints nothing about it.
@@ -121,7 +148,8 @@ It never falls back to the whole network: a step of the namespace, or of the bri
 
 With a host list the sandbox limits where any process can connect, so a broad rule is safe.
 With `network = ["devbox.example.net:22"]` you may allow `Bash(ssh:*)`: the sandbox keeps `ssh` to the listed hosts, whatever the command text is.
-That is why there is no `except` form: the sandbox, not the rule text, is what limits a connection.
+That is why there is no `except` form in the rules: the sandbox, not the rule text, is what limits a connection.
+To keep `ssh $HOST` off some hosts, deny them in the network list, as shown above.
 
 ## What rules stop and what only the sandbox stops
 

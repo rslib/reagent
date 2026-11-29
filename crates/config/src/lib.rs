@@ -104,8 +104,8 @@ pub struct Sandbox {
 }
 
 /// The `[sandbox] network` setting: `true` or `false`, or the `host:port`
-/// entries a command may reach through the run's proxy. Only allow entries
-/// exist; there is no deny form.
+/// entries a command may reach through the run's proxy. An entry with a `!`
+/// in front denies, and a deny entry wins over every allow entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Network {
     /// Whether a command may open any connection.
@@ -146,6 +146,12 @@ impl<'de> Deserialize<'de> for Network {
                 while let Some(text) = seq.next_element::<String>()? {
                     hosts.push(Host::parse(&text).map_err(A::Error::custom)?);
                 }
+                if hosts.iter().any(Host::denies) && hosts.iter().all(Host::denies) {
+                    return Err(A::Error::custom(
+                        "sandbox.network has only ! entries, so it allows nothing; \
+                         add \"*:*\" to allow the other hosts",
+                    ));
+                }
                 Ok(Network::Hosts(hosts))
             }
         }
@@ -156,18 +162,25 @@ impl<'de> Deserialize<'de> for Network {
 
 /// One `host:port` entry of `[sandbox] network`, whose host is compared
 /// without case and whose IP literals are compared as addresses. An IPv6 host
-/// is written in brackets.
+/// is written in brackets. A host may hold `*` and `?` globs, a port may be
+/// `*` for every port, and a `!` in front makes the entry deny.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Host {
     host: String,
-    port: u16,
+    /// `None` for `*`, every port.
+    port: Option<u16>,
+    deny: bool,
 }
 
 impl Host {
-    /// Parses `host:port`, or names the entry in the reason it refuses it.
+    /// Parses `[!]host:port`, or names the entry in the reason it refuses it.
     pub fn parse(text: &str) -> Result<Host, String> {
         let bad = |why: &str| format!("sandbox.network entry \"{text}\" {why}");
-        let (host, port) = match text.strip_prefix('[') {
+        let (deny, rest) = match text.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (host, port) = match rest.strip_prefix('[') {
             Some(bracketed) => {
                 let end = bracketed.find(']').ok_or_else(|| bad("has no closing ]"))?;
                 let port = bracketed[end + 1..]
@@ -175,7 +188,7 @@ impl Host {
                     .ok_or_else(|| bad("needs a port after the ]"))?;
                 (&bracketed[..end], port)
             }
-            None => text
+            None => rest
                 .rsplit_once(':')
                 .ok_or_else(|| bad("is not host:port"))?,
         };
@@ -184,7 +197,7 @@ impl Host {
         }
         // An IPv6 address goes in brackets and nothing else does, so a `:`
         // never splits a host in two ways.
-        let bracketed = text.starts_with('[');
+        let bracketed = rest.starts_with('[');
         if bracketed && host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(bad(
                 "has brackets around something that is not an IPv6 address",
@@ -197,18 +210,23 @@ impl Host {
         }
         if host
             .chars()
-            .any(|ch| ch == ' ' || ch == '/' || ch == '*' || ch.is_control())
+            .any(|ch| ch == ' ' || ch == '/' || ch == '!' || ch.is_control())
         {
-            return Err(bad("has a space, / or * in its host"));
+            return Err(bad("has a space, / or ! in its host"));
         }
-        let port: u16 = port
-            .parse()
-            .ok()
-            .filter(|port| *port != 0)
-            .ok_or_else(|| bad("needs a port 1-65535"))?;
+        let port = match port {
+            "*" => None,
+            port => Some(
+                port.parse()
+                    .ok()
+                    .filter(|port: &u16| *port != 0)
+                    .ok_or_else(|| bad("needs a port 1-65535 or *"))?,
+            ),
+        };
         Ok(Host {
             host: host.to_string(),
             port,
+            deny,
         })
     }
 
@@ -217,26 +235,126 @@ impl Host {
         &self.host
     }
 
-    /// The port.
-    pub fn port(&self) -> u16 {
+    /// The port, or `None` when the entry names every port.
+    pub fn port(&self) -> Option<u16> {
         self.port
     }
 
-    /// Whether the entry names this machine, which the sandbox allows without
-    /// the proxy.
+    /// Whether the entry denies the hosts it names.
+    pub fn denies(&self) -> bool {
+        self.deny
+    }
+
+    /// Whether the entry allows one port of this machine, which the sandbox
+    /// allows without the proxy.
     pub fn is_loopback(&self) -> bool {
-        self.host.eq_ignore_ascii_case("localhost")
-            || self.host == "127.0.0.1"
-            || self.host == "::1"
+        !self.deny
+            && self.port.is_some()
+            && LOOPBACK
+                .iter()
+                .any(|name| self.host.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether the entry denies `port` on some loopback address, so the port
+    /// must stay behind the proxy and never open directly.
+    pub fn denies_loopback(&self, port: u16) -> bool {
+        self.deny
+            && self.port.is_none_or(|own| own == port)
+            && (LOOPBACK.iter().any(|name| self.matches(name, port))
+                || self
+                    .host
+                    .trim_end_matches('.')
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.to_canonical())
+                    .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified()))
+    }
+
+    /// Whether the entry names `host:port`. An IP literal is compared as an
+    /// address with an IP entry, and as text with a glob in its canonical
+    /// form too; a name is compared without case and without a trailing dot,
+    /// as a glob when the entry holds `*` or `?`.
+    pub fn matches(&self, host: &str, port: u16) -> bool {
+        if self.port.is_some_and(|own| own != port) {
+            return false;
+        }
+        let (own, host) = (self.host.trim_end_matches('.'), host.trim_end_matches('.'));
+        // `::ffff:10.1.2.3` reaches `10.1.2.3`, so an address compares in
+        // canonical form.
+        let wanted = host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| ip.to_canonical());
+        if let (Some(wanted), Ok(listed)) = (wanted, own.parse::<std::net::IpAddr>()) {
+            return wanted == listed.to_canonical();
+        }
+        if own.contains(['*', '?']) {
+            glob::glob_any_folded(own.as_bytes(), host.as_bytes())
+                || wanted.is_some_and(|ip| {
+                    glob::glob_any_folded(own.as_bytes(), ip.to_string().as_bytes())
+                })
+        } else {
+            own.eq_ignore_ascii_case(host)
+        }
+    }
+}
+
+/// The names of this machine that the sandbox lets a listed port reach
+/// directly.
+const LOOPBACK: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Whether `entries` let a command reach `host:port`: one allow entry names
+/// it and no deny entry does. With a deny entry in the list, a target that
+/// the resolver may read as an address in another spelling is refused, since
+/// no entry can name it.
+pub fn reaches(entries: &[Host], host: &str, port: u16) -> bool {
+    if entries.iter().any(Host::denies) && odd_address(host) {
+        return false;
+    }
+    let mut allowed = false;
+    for entry in entries {
+        if entry.matches(host, port) {
+            if entry.deny {
+                return false;
+            }
+            allowed = true;
+        }
+    }
+    allowed
+}
+
+/// Whether `host` is not a plain IP literal but the resolver may still take
+/// it as an address: a zone such as `fe80::1%en0`, or a last label of digits
+/// or `0x` hex, such as `167838211`, `0x0a010203`, `10.1.515` or `012.1.2.3`.
+/// No DNS name ends in such a label.
+fn odd_address(host: &str) -> bool {
+    if host.contains('%') {
+        return true;
+    }
+    let bare = host.trim_end_matches('.');
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let last = bare.rsplit('.').next().unwrap_or("");
+    let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+    match hex {
+        Some(digits) => !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        None => !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()),
     }
 }
 
 impl std::fmt::Display for Host {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.deny {
+            f.write_str("!")?;
+        }
         if self.host.contains(':') {
-            write!(f, "[{}]:{}", self.host, self.port)
+            write!(f, "[{}]:", self.host)?;
         } else {
-            write!(f, "{}:{}", self.host, self.port)
+            write!(f, "{}:", self.host)?;
+        }
+        match self.port {
+            Some(port) => write!(f, "{port}"),
+            None => f.write_str("*"),
         }
     }
 }
@@ -1545,12 +1663,12 @@ mod tests {
             ]
         );
         assert_eq!(hosts[0].host(), "devbox.example.net");
-        assert_eq!(hosts[0].port(), 22);
+        assert_eq!(hosts[0].port(), Some(22));
         assert_eq!(hosts[3].host(), "::1");
         assert!(hosts[2].is_loopback() && hosts[3].is_loopback());
         assert!(!hosts[0].is_loopback());
         // An empty list is no network, and no error.
-        assert_eq!(Host::parse("h:1").map(|host| host.port()), Ok(1));
+        assert_eq!(Host::parse("h:1").map(|host| host.port()), Ok(Some(1)));
         assert_eq!(Network::Hosts(Vec::new()).hosts().len(), 0);
     }
 
@@ -1566,7 +1684,10 @@ mod tests {
             "github.com:port",
             "git hub.com:443",
             "github.com/x:443",
-            "*.github.com:443",
+            "!",
+            "!!a:1",
+            "a!b:1",
+            "[*]:1",
             "[::1]",
             "[::1:8080",
             "[]:8080",
@@ -1583,6 +1704,96 @@ mod tests {
             let error = load(Some(&path), None).unwrap_err();
             assert!(error.contains(&format!("\"{text}\"")), "{text}: {error}");
         }
+    }
+
+    #[test]
+    fn host_list_globs_and_deny_entries_match() {
+        let entries: Vec<Host> = [
+            "*:*",
+            "!*.llnl.gov:*",
+            "!corona*:*",
+            "!10.1.2.3:*",
+            "!x.org:22",
+        ]
+        .into_iter()
+        .map(|text| Host::parse(text).expect("an entry"))
+        .collect();
+        assert_eq!(entries[1].to_string(), "!*.llnl.gov:*");
+        assert!(entries[1].denies() && !entries[0].denies());
+        assert_eq!(entries[0].port(), None);
+        for (host, port, wanted) in [
+            ("github.com", 443, true),
+            ("corona.llnl.gov", 22, false),
+            ("CORONA.LLNL.GOV.", 22, false),
+            ("tuolumne.llnl.gov", 443, false),
+            ("llnl.gov", 443, true),
+            ("corona", 22, false),
+            ("corona212", 22, false),
+            ("Corona.", 22, false),
+            ("10.1.2.3", 80, false),
+            ("10.1.2.4", 80, true),
+            ("x.org", 22, false),
+            ("x.org", 443, true),
+            ("::1", 8080, true),
+        ] {
+            assert_eq!(reaches(&entries, host, port), wanted, "{host}:{port}");
+        }
+        for odd in [
+            "::ffff:10.1.2.3",
+            "0:0:0:0:0:ffff:a01:203",
+            "167838211",
+            "0x0a010203",
+            "10.1.515",
+            "012.1.2.3",
+            "fe80::1%en0",
+        ] {
+            assert!(!reaches(&entries, odd, 80), "{odd} passes the deny");
+        }
+        let subnet = ["*:*", "!10.1.*:*"].map(|text| Host::parse(text).expect("an entry"));
+        assert!(!reaches(&subnet, "::ffff:10.1.2.3", 80));
+        assert!(!reaches(&subnet, "10.1.2.3.", 80) && reaches(&subnet, "10.2.3.4.", 80));
+        for entry in ["!0.0.0.0:8080", "!127.0.0.2.:8080"] {
+            assert!(Host::parse(entry).is_ok_and(|host| host.denies_loopback(8080)));
+        }
+        assert!(reaches(&subnet, "foo.0x", 80));
+        let loopback = Host::parse("!127.0.0.2:8080").expect("an entry");
+        assert!(loopback.denies_loopback(8080) && !loopback.denies_loopback(9000));
+        assert!(
+            Host::parse("!local*:*")
+                .expect("an entry")
+                .denies_loopback(1)
+        );
+        assert!(
+            !Host::parse("!10.1.2.3:*")
+                .expect("an entry")
+                .denies_loopback(1)
+        );
+        // With no deny entry, an odd spelling meets the allow entries as text.
+        let open = [Host::parse("*:*").expect("an entry")];
+        assert!(reaches(&open, "167838211", 80));
+        assert!(reaches(&open, "api.v2.example", 80));
+        let exact = [Host::parse("GitHub.com:443").expect("an entry")];
+        assert!(reaches(&exact, "github.com", 443));
+        assert!(!reaches(&exact, "github.com", 80));
+        assert!(!reaches(&exact, "api.github.com", 443));
+        assert!(!Host::parse("127.0.0.1:*").expect("an entry").is_loopback());
+        assert!(
+            !Host::parse("!127.0.0.1:80")
+                .expect("an entry")
+                .is_loopback()
+        );
+    }
+
+    #[test]
+    fn host_list_of_only_deny_entries_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write(
+            dir.path(),
+            "g.toml",
+            "[sandbox]\nnetwork = [\"!corona*:*\"]\n",
+        );
+        let error = load(Some(&path), None).unwrap_err();
+        assert!(error.contains("only ! entries"), "{error}");
     }
 
     #[test]

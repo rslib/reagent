@@ -218,6 +218,42 @@ fn dowild(pat: &[u8], mut p: usize, text: &[u8], mut t: usize) -> i8 {
     if at(text, t) != 0 { NOMATCH } else { MATCH }
 }
 
+/// A glob where `*` matches any run of characters, `/` included, and `?`
+/// one character.
+pub fn glob_any(pattern: &[u8], text: &[u8]) -> bool {
+    glob_any_by(pattern, text, |a, b| a == b)
+}
+
+/// [`glob_any`] with ASCII case folded, for host names.
+pub fn glob_any_folded(pattern: &[u8], text: &[u8]) -> bool {
+    glob_any_by(pattern, text, |a, b| a.eq_ignore_ascii_case(&b))
+}
+
+fn glob_any_by(pattern: &[u8], text: &[u8], same: impl Fn(u8, u8) -> bool) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || same(pattern[p], text[t])) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if let Some(at) = star {
+            p = at + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
