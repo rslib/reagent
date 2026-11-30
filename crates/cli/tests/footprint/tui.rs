@@ -1266,6 +1266,10 @@ async fn no_motion_holds_the_bar_still_and_draws_at_most_a_frame_a_second() {
     tui.status("working").await;
     tui.until("\u{25b1}\u{25b0}\u{25b0}\u{25b0}\u{25b1}\u{25b1}\u{25b1}\u{25b1}")
         .await;
+    // The session's title lands in the sidebar by the first tick, and a frame
+    // that draws it with the tick is not the clock's alone. The window opens
+    // after that tick, so each tick in it is a step.
+    tui.status("1s").await;
     let frames = tui.frames();
     let steps = tui.steps();
     let bytes = tui.bytes();
