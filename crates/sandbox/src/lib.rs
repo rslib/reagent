@@ -569,8 +569,8 @@ mod netns {
 
     /// `SIOCGIFFLAGS` and `SIOCSIFFLAGS` of `<linux/sockios.h>`: read and set
     /// the flags of an interface.
-    const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
-    const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
+    const SIOCGIFFLAGS: libc::Ioctl = 0x8913;
+    const SIOCSIFFLAGS: libc::Ioctl = 0x8914;
     /// `IFF_UP` of `<net/if.h>`.
     const IFF_UP: libc::c_short = 0x1;
     /// The most connections one listener of the bridge has waiting.
