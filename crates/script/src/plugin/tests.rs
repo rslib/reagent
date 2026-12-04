@@ -3974,8 +3974,10 @@ async fn jobs_lists_a_running_job_and_a_finished_one() {
     let bash = reagent_tools::bash::Bash::new(work.path()).with_jobs(std::sync::Arc::clone(&table));
     for command in ["sleep 60", "echo done; exit 3"] {
         let args = json!({ "command": command, "background": true }).to_string();
-        let started = bash.run(&args, &CancellationToken::new()).await;
+        let mut started = bash.run(&args, &CancellationToken::new()).await;
         assert!(!started.is_error, "{}", started.content);
+        // As the batch keeps it: a dropped start kills its job.
+        started.take_marks().keep();
     }
     let begun = Instant::now();
     while table.snapshot()[1].running && begun.elapsed() < WAIT {

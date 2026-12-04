@@ -109,7 +109,8 @@ impl JobTable {
     /// Takes over a started child: a pump task reads its output into the
     /// job's spill file and ring, and the table owns its process group.
     /// `command` is what the shell runs, and `early` is output the start
-    /// already read.
+    /// already read. The mark kills the job when the result never reaches
+    /// the model, so no job runs that the model does not know of.
     pub(crate) async fn start(
         &self,
         command: &str,
@@ -118,7 +119,7 @@ impl JobTable {
         pid: u32,
         early: Vec<u8>,
         life_ms: u64,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Marks), String> {
         if self.full() {
             return Err(full_text());
         }
@@ -156,7 +157,14 @@ impl JobTable {
             early,
             life_ms,
         ));
-        Ok(text)
+        let mut marks = Marks::default();
+        marks.push(move |kept| {
+            if !kept {
+                job.stop(Stop::Kill);
+                job.lock().end_shown = true;
+            }
+        });
+        Ok((text, marks))
     }
 
     /// Kills every job that still runs and waits a short while for each to be
@@ -225,10 +233,13 @@ impl JobTable {
             .filter(|job| !shown.iter().any(|(other, _)| other.id == job.id))
         {
             let state = job.lock();
+            if state.end_shown {
+                continue;
+            }
             if state.end.is_none() {
                 running += 1;
                 new += u32::from(state.total > state.shown);
-            } else if !state.end_shown {
+            } else {
                 ended += 1;
             }
         }
@@ -444,10 +455,10 @@ impl Job {
         self.lock().end.is_none()
     }
 
-    /// Whether the job runs or its end is still to show.
+    /// Whether the job runs or its end is still to show. A job whose start
+    /// was dropped has its end marked shown while it still dies.
     fn open(&self) -> bool {
-        let state = self.lock();
-        state.end.is_none() || !state.end_shown
+        !self.lock().end_shown
     }
 
     fn stop(&self, stop: Stop) {
@@ -946,10 +957,14 @@ mod tests {
                 .await
         }
 
+        /// Starts a job whose start result reaches the model.
         async fn start_with(&self, args: serde_json::Value) -> ToolOutput {
-            self.bash
+            let mut output = self
+                .bash
                 .run(&args.to_string(), &CancellationToken::new())
-                .await
+                .await;
+            output.take_marks().keep();
+            output
         }
 
         /// Runs a call whose result reaches the model, as the batch keeps it.
@@ -1181,6 +1196,39 @@ mod tests {
             "{}",
             output.content
         );
+        session.table.stop_all().await;
+    }
+
+    /// A start whose result never reaches the model, as a cancelled call's
+    /// under a plugin hook or in codemode, kills its job and shows it nowhere.
+    #[tokio::test]
+    async fn job_a_dropped_start_kills_its_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(&tmp);
+        let dropped = session
+            .bash
+            .run(
+                r#"{"command":"sleep 60","background":true}"#,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            dropped.content.starts_with("job 1 started"),
+            "{}",
+            dropped.content
+        );
+        drop(dropped);
+        // Before the killed job ends, too.
+        session.start("sleep 60").await;
+        let output = session.wait(serde_json::json!({ "wait_s": 0 })).await;
+        assert!(output.content.starts_with("job 2: "), "{}", output.content);
+        assert!(!output.content.contains("other jobs"), "{}", output.content);
+        let job = Arc::clone(&session.table.lock()[0]);
+        session
+            .table
+            .wait_end(&job, Instant::now() + STOP_WAIT)
+            .await;
+        assert!(!job.running(), "the dropped start left its job running");
         session.table.stop_all().await;
     }
 
