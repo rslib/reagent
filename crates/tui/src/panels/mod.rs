@@ -22,7 +22,7 @@
 //! under the others when the handshake named a skill, so a session with none
 //! draws the four panels it always did.
 
-mod changes;
+pub(crate) mod changes;
 mod clients;
 mod context;
 mod plugin;

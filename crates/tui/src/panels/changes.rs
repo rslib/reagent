@@ -49,11 +49,13 @@ struct EditArgs<'a> {
 
 /// One replacement of an `edit` call's list.
 #[derive(Debug, Deserialize)]
-struct Replacement<'a> {
+pub(crate) struct Replacement<'a> {
+    /// The text it replaces.
     #[serde(borrow)]
-    old_string: Cow<'a, str>,
+    pub(crate) old_string: Cow<'a, str>,
+    /// The text it writes.
     #[serde(borrow)]
-    new_string: Cow<'a, str>,
+    pub(crate) new_string: Cow<'a, str>,
 }
 
 /// One file as the panel draws it.

@@ -1045,7 +1045,7 @@ pub(crate) mod rows {
     /// One line of the diff under an edit.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Diff<'a> {
-        /// The line number in the file.
+        /// The line's number in its replacement, from 1: a 1 starts the next one.
         pub(crate) number: u32,
         /// What the line did.
         pub(crate) kind: DiffKind,
@@ -3046,6 +3046,45 @@ pub(crate) mod rows {
         let rule = half.saturating_add(1);
         let right = rule.saturating_add(2);
         let right_width = width.saturating_sub(right);
+        // Each replacement numbers its lines from 1, and its halves pair only
+        // with each other.
+        let mut rest = diff;
+        while rest.clone().next().is_some() {
+            let size = rest
+                .clone()
+                .skip(1)
+                .position(|line| line.number == 1)
+                .map_or(usize::MAX, |at| at + 1);
+            let hunk = rest.clone().take(size);
+            for _ in 0..size {
+                if rest.next().is_none() {
+                    break;
+                }
+            }
+            paint_hunk(
+                rows,
+                sink,
+                styles,
+                lines,
+                hunk,
+                [half, rule, right, right_width],
+            );
+        }
+    }
+
+    /// One replacement of a wide diff: its old lines at the left, its new lines
+    /// at the right, paired row by row.
+    fn paint_hunk<'a, I>(
+        rows: &mut Rows,
+        sink: &mut dyn Sink,
+        styles: &Styles,
+        lines: &DiffStyles,
+        diff: I,
+        [half, rule, right, right_width]: [u16; 4],
+    ) where
+        I: Iterator<Item = Diff<'a>> + Clone,
+    {
+        let width = rows.width;
         let mut old = diff.clone().filter(|line| line.kind != DiffKind::Add);
         let mut new = diff.filter(|line| line.kind != DiffKind::Delete);
         loop {
@@ -6037,6 +6076,28 @@ pub(crate) mod rows {
                 .expect("the added line is drawn");
             assert!(removed < 57, "the old line is at the left: {changed:?}");
             assert!(added > 57, "the new line is at the right: {changed:?}");
+        }
+
+        /// At 120 columns each replacement of an `edits` list pairs its halves
+        /// only with each other: a later replacement's old line never sits
+        /// beside an earlier one's new line.
+        #[test]
+        fn diff_side_by_side_keeps_each_replacement_apart() {
+            let tool = finished(
+                r#"{"path":"a.txt","edits":[{"old_string":"one","new_string":"one\ntwo"},{"old_string":"x","new_string":"y"}]}"#,
+            );
+            let mut app = app(true);
+            paint_one(&mut app, &tool);
+            let rows = screen_rows(&app);
+            let at =
+                |needle: &str| at(&rows, needle).unwrap_or_else(|| panic!("{needle}: {rows:?}"));
+            assert_eq!(at("- one"), at("+ one"), "{rows:?}");
+            assert_eq!(at("+ two"), at("+ one") + 1, "{rows:?}");
+            assert_eq!(
+                at("- x"),
+                at("+ two") + 1,
+                "the next replacement starts on its own row: {rows:?}"
+            );
         }
 
         /// Under 120 columns the diff keeps one column, its lines highlighted.

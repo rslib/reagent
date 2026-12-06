@@ -65,6 +65,7 @@ use crate::keys::{self, Action, Choice, EditKey, HINTS, Keys, Leader, Overlay, q
 use crate::layout::{self, Rect};
 use crate::markdown::Markdown;
 use crate::mouse::Mouse;
+use crate::panels::changes::Replacement;
 use crate::panels::{ContextPanel, SessionRow, SessionsPanel, SkillsPanel};
 use crate::picture::{self, Picture, Source as PictureSource, StyleBudget};
 use crate::picture_native::{self, Native, Protocol};
@@ -1172,7 +1173,7 @@ struct OwnedSpan {
 /// One line of an edit's diff, owned by the tool.
 #[derive(Debug)]
 pub(crate) struct OwnedDiff {
-    /// The line number in the file.
+    /// The line's number in its replacement, from 1: a 1 starts the next one.
     pub(crate) number: u32,
     /// What the line did.
     pub(crate) kind: DiffKind,
@@ -1307,6 +1308,11 @@ impl Tool {
         let mut new = highlight::State::default();
         let mut spans = Vec::new();
         for (number, kind, text) in call.diff().take(DIFF_MAX) {
+            if number == 1 {
+                // A replacement starts at another place in the file.
+                old = highlight::State::default();
+                new = highlight::State::default();
+            }
             let mut tokens = Vec::new();
             if let Some(language) = language {
                 match kind {
@@ -1857,6 +1863,8 @@ struct Edit<'a> {
     old: Option<Cow<'a, str>>,
     /// The lines it adds.
     new: Option<Cow<'a, str>>,
+    /// The replacements of an `edits` list, each drawn after the one before.
+    list: Vec<Replacement<'a>>,
 }
 
 /// The arguments of a call, borrowed from the frame.
@@ -1877,6 +1885,9 @@ struct CallArgs<'a> {
     /// `edit`: the text it writes.
     #[serde(default, borrow)]
     new_string: Option<Cow<'a, str>>,
+    /// `edit`: a list of replacements.
+    #[serde(default, borrow)]
+    edits: Option<Vec<Replacement<'a>>>,
     /// `write`: the whole content.
     #[serde(default, borrow)]
     content: Option<Cow<'a, str>>,
@@ -1911,17 +1922,28 @@ impl<'a> Call<'a> {
                 .unwrap_or_else(|| short(arguments)),
         };
         let edit = match name {
-            "edit" => Some(Edit {
-                added: count(args.new_string.as_deref()),
-                removed: count(args.old_string.as_deref()),
-                old: args.old_string,
-                new: args.new_string,
-            }),
+            "edit" => {
+                let list = args.edits.unwrap_or_default();
+                let mut added = count(args.new_string.as_deref());
+                let mut removed = count(args.old_string.as_deref());
+                for edit in &list {
+                    added += count(Some(&edit.new_string));
+                    removed += count(Some(&edit.old_string));
+                }
+                Some(Edit {
+                    added,
+                    removed,
+                    old: args.old_string,
+                    new: args.new_string,
+                    list,
+                })
+            }
             "write" => args.content.map(|content| Edit {
                 added: count(Some(&content)),
                 removed: 0,
                 old: None,
                 new: Some(content),
+                list: Vec::new(),
             }),
             _ => None,
         };
@@ -1935,24 +1957,28 @@ impl<'a> Call<'a> {
 }
 
 impl Edit<'_> {
-    /// The diff lines of the edit, oldest first: what it removes, then what it
-    /// writes.
+    /// The diff lines of the edit, oldest first: what each replacement removes,
+    /// then what it writes. Each replacement numbers its lines from 1, so a line
+    /// numbered 1 starts a new one.
     fn diff(&self) -> impl Iterator<Item = (u32, DiffKind, &str)> {
-        let old = self
-            .old
-            .as_deref()
-            .unwrap_or_default()
-            .lines()
-            .map(|text| (DiffKind::Delete, text));
-        let new = self
-            .new
-            .as_deref()
-            .unwrap_or_default()
-            .lines()
-            .map(|text| (DiffKind::Add, text));
-        old.chain(new)
-            .enumerate()
-            .map(|(index, (kind, text))| (index as u32 + 1, kind, text))
+        let single = [(self.old.as_deref(), self.new.as_deref())];
+        let list = self
+            .list
+            .iter()
+            .map(|edit| (Some(&*edit.old_string), Some(&*edit.new_string)));
+        single.into_iter().chain(list).flat_map(|(old, new)| {
+            let old = old
+                .unwrap_or_default()
+                .lines()
+                .map(|text| (DiffKind::Delete, text));
+            let new = new
+                .unwrap_or_default()
+                .lines()
+                .map(|text| (DiffKind::Add, text));
+            old.chain(new)
+                .enumerate()
+                .map(|(index, (kind, text))| (index as u32 + 1, kind, text))
+        })
     }
 }
 

@@ -10996,3 +10996,48 @@ async fn resizes_end_clean(options: Options) {
 async fn a_resize_leaves_no_cell_of_the_old_width_full_screen() {
     resizes_end_clean(full()).await;
 }
+
+/// An `edit` call with an `edits` list counts and draws every replacement,
+/// as a single replacement does.
+#[test]
+fn an_edits_list_call_counts_and_draws_every_replacement() {
+    let call = super::Call::parse(
+        "edit",
+        r#"{"path":"a.rs","edits":[{"old_string":"one\n","new_string":"one\ntwo\n"},{"old_string":"x\n","new_string":"y\n"}]}"#,
+    );
+    let edit = call.edit().expect("an edit call makes an edit");
+    assert_eq!((edit.added, edit.removed), (3, 2));
+    let lines: Vec<(u32, super::DiffKind, &str)> = edit.diff().collect();
+    assert_eq!(
+        lines,
+        [
+            (1, super::DiffKind::Delete, "one"),
+            (2, super::DiffKind::Add, "one"),
+            (3, super::DiffKind::Add, "two"),
+            (1, super::DiffKind::Delete, "x"),
+            (2, super::DiffKind::Add, "y")
+        ],
+        "each replacement numbers its lines from 1"
+    );
+}
+
+/// A comment one replacement leaves open does not color the next one, which
+/// sits at another place in the file.
+#[test]
+fn an_open_comment_does_not_carry_into_the_next_replacement() {
+    let mut tool = super::Tool::new("call-1", "edit");
+    tool.set_call(
+        "edit",
+        r#"{"path":"a.c","edits":[{"old_string":"a","new_string":"/* open"},{"old_string":"b","new_string":"int size = 2;"}]}"#,
+        160,
+    );
+    let last = tool.diff.last().expect("the second replacement's new line");
+    assert_eq!(last.text, "int size = 2;");
+    assert!(
+        last.tokens
+            .iter()
+            .all(|span| span.token != crate::highlight::Token::Comment),
+        "{:?}",
+        last.tokens
+    );
+}
