@@ -1074,10 +1074,8 @@ impl Session {
                         text: Cow::Owned(text.clone()),
                     },
                 }];
-                if let Some(tool) = &tool
-                    && let Some(diff) = diff_of(&tool.name, tool.arguments.as_ref(), &self.cwd)
-                {
-                    content.push(diff);
+                if let Some(tool) = &tool {
+                    diffs_of(&tool.name, tool.arguments.as_ref(), &self.cwd, &mut content);
                 }
                 self.send(Change::ToolCallUpdate {
                     tool_call_id: &id,
@@ -1755,10 +1753,8 @@ pub(super) async fn replay(
                         text: Cow::Borrowed(cut(&result.content)),
                     },
                 }];
-                if let Some(tool) = &tool
-                    && let Some(diff) = diff_of(&tool.name, tool.arguments.as_ref(), cwd)
-                {
-                    content.push(diff);
+                if let Some(tool) = &tool {
+                    diffs_of(&tool.name, tool.arguments.as_ref(), cwd, &mut content);
                 }
                 note(
                     editor,
@@ -1905,29 +1901,88 @@ fn locations_of(arguments: Option<&Value>, cwd: &Path) -> Vec<Location> {
     }]
 }
 
-/// The change an `edit` or a `write` made, from the arguments the model wrote.
-fn diff_of(name: &str, arguments: Option<&Value>, cwd: &Path) -> Option<ToolContent<'static>> {
-    let arguments = arguments?;
-    let path = arguments["path"].as_str()?;
+/// The changes an `edit` or a `write` made, from the arguments the model wrote:
+/// one diff for each replacement of an `edits` list.
+fn diffs_of(name: &str, arguments: Option<&Value>, cwd: &Path, content: &mut Vec<ToolContent<'_>>) {
+    let Some(arguments) = arguments else {
+        return;
+    };
+    let Some(path) = arguments["path"].as_str() else {
+        return;
+    };
     let path = absolute(cwd, path);
+    let diff = |old: &Value, new: &Value| {
+        Some(ToolContent::Diff {
+            path: path.clone(),
+            old_text: old.as_str().map(str::to_string),
+            new_text: new.as_str()?.to_string(),
+        })
+    };
     match name {
-        "write" => Some(ToolContent::Diff {
-            path,
-            old_text: None,
-            new_text: arguments["content"].as_str()?.to_string(),
-        }),
-        "edit" => Some(ToolContent::Diff {
-            path,
-            old_text: arguments["old_string"].as_str().map(str::to_string),
-            new_text: arguments["new_string"].as_str()?.to_string(),
-        }),
-        _ => None,
+        "write" => content.extend(diff(&Value::Null, &arguments["content"])),
+        "edit" => {
+            content.extend(diff(&arguments["old_string"], &arguments["new_string"]));
+            if let Some(edits) = arguments["edits"].as_array() {
+                content.extend(
+                    edits
+                        .iter()
+                        .filter_map(|edit| diff(&edit["old_string"], &edit["new_string"])),
+                );
+            }
+        }
+        _ => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `edit` call with an `edits` list sends one diff for each replacement.
+    #[test]
+    fn an_edits_list_sends_a_diff_for_each_replacement() {
+        let arguments = serde_json::json!({
+            "path": "a.rs",
+            "edits": [
+                { "old_string": "one", "new_string": "two" },
+                { "old_string": "x", "new_string": "y" }
+            ]
+        });
+        let mut content = Vec::new();
+        diffs_of("edit", Some(&arguments), Path::new("/w"), &mut content);
+        let sent = serde_json::to_value(&content).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!([
+                { "type": "diff", "path": "/w/a.rs", "oldText": "one", "newText": "two" },
+                { "type": "diff", "path": "/w/a.rs", "oldText": "x", "newText": "y" }
+            ])
+        );
+    }
+
+    /// The single form and a `write` each send one diff, as before the list.
+    #[test]
+    fn a_single_edit_and_a_write_send_one_diff() {
+        let diffs = |name: &str, arguments: serde_json::Value| {
+            let mut content = Vec::new();
+            diffs_of(name, Some(&arguments), Path::new("/w"), &mut content);
+            serde_json::to_value(&content).unwrap()
+        };
+        assert_eq!(
+            diffs(
+                "edit",
+                serde_json::json!({ "path": "a.rs", "old_string": "one", "new_string": "two" })
+            ),
+            serde_json::json!([{ "type": "diff", "path": "/w/a.rs", "oldText": "one", "newText": "two" }])
+        );
+        assert_eq!(
+            diffs(
+                "write",
+                serde_json::json!({ "path": "b.rs", "content": "all" })
+            ),
+            serde_json::json!([{ "type": "diff", "path": "/w/b.rs", "oldText": null, "newText": "all" }])
+        );
+    }
 
     #[test]
     fn job_a_job_call_is_execute_work() {
