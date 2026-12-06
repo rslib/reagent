@@ -101,7 +101,7 @@ pub struct Replacement {
 }
 
 /// The error for a call that gives neither form, or both.
-const INVALID_FORM: &str = "invalid arguments: give old_string and new_string, or an edits list";
+const INVALID_FORM: &str = "invalid arguments: give an edits list of old_string and new_string";
 
 /// The replacements a call asks for, after the shape check. The texts are
 /// owned, so the plan moves into the blocking job that applies it.
@@ -1426,9 +1426,9 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: NAME.into(),
         description: concat!(
-            "Replace exact text in a file. `old_string` must match one place exactly, ",
-            "whitespace included, unless `replace_all` is true or `line` picks the nearest match. ",
-            "Use `edits` for several places. ",
+            "Replace exact text in a file. Put every change to the file in `edits`, in one call. ",
+            "Each `old_string` must match one place exactly, whitespace included, ",
+            "unless `replace_all` is true or `line` picks the nearest match. ",
             "Do not include the line-number prefix that read prints."
         )
         .into(),
@@ -1436,10 +1436,6 @@ pub fn spec() -> ToolSpec {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Path of the file." },
-                "old_string": { "type": "string" },
-                "new_string": { "type": "string" },
-                "replace_all": { "type": "boolean", "description": "Replace every occurrence." },
-                "line": { "type": "integer" },
                 "edits": {
                     "type": "array",
                     "description": "Each matched against the file as read.",
@@ -1448,14 +1444,14 @@ pub fn spec() -> ToolSpec {
                         "properties": {
                             "old_string": { "type": "string" },
                             "new_string": { "type": "string" },
-                            "replace_all": { "type": "boolean" },
+                            "replace_all": { "type": "boolean", "description": "Replace every occurrence." },
                             "line": { "type": "integer" }
                         },
                         "required": ["old_string", "new_string"]
                     }
                 }
             },
-            "required": ["path"]
+            "required": ["path", "edits"]
         }),
     }
 }
@@ -1466,6 +1462,18 @@ mod tests {
 
     fn tool(tmp: &tempfile::TempDir) -> Edit {
         Edit::new(tmp.path())
+    }
+
+    /// A model that sees a single top-level replacement sends one call per
+    /// change, one turn each; the spec shows only the list so it batches them.
+    #[test]
+    fn spec_shows_only_the_edits_list() {
+        let schema = spec().input_schema;
+        let properties = schema["properties"].as_object().unwrap();
+        let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["edits", "path"]);
+        assert_eq!(schema["required"], serde_json::json!(["path", "edits"]));
     }
 
     async fn write(tmp: &tempfile::TempDir, name: &str, contents: &str) {
