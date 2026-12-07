@@ -172,7 +172,7 @@ fn budget_bytes() -> usize {
         reagent_agent::archive::spec(),
     ];
     let serialized = serde_json::to_string(&specs).expect("tool specs serialize");
-    let prompt = prompt::system_with("examples/", "");
+    let prompt = prompt::system_with(prompt::TEMPLATE, "examples/", "");
     serialized.len() + prompt.len()
 }
 
@@ -190,7 +190,7 @@ fn job_budget_bytes() -> usize {
         reagent_agent::archive::spec(),
     ];
     let serialized = serde_json::to_string(&specs).expect("tool specs serialize");
-    let prompt = prompt::system_with("examples/", "");
+    let prompt = prompt::system_with(prompt::TEMPLATE, "examples/", "");
     serialized.len() + prompt.len()
 }
 

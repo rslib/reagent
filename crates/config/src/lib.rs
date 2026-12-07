@@ -38,6 +38,8 @@ pub struct Settings {
     pub policy: Option<Vec<String>>,
     /// The tool names, as written in the file.
     pub tools: Option<Vec<String>>,
+    /// The system prompt of a run: `default` or a file path.
+    pub prompt: Option<String>,
     /// The MCP server names to start, with the `+name`/`-name` edits.
     pub mcp: Option<Vec<String>>,
     /// An `mcp_servers` table, refused: servers belong in `mcp.toml`.
@@ -430,7 +432,51 @@ pub enum Ui {
     Inline,
 }
 
+/// The system prompt of a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Prompt {
+    /// The built-in prompt: short rules for how to use the tools.
+    #[default]
+    Default,
+    /// The user's own template, read from this file at run start.
+    File(PathBuf),
+}
+
+impl Prompt {
+    /// The prompt `text` names: `default` or a file path, which holds
+    /// a `/`. A leading `~/` is the folder `home`.
+    pub fn parse(text: &str, home: Option<&Path>) -> Result<Self, String> {
+        match text {
+            "default" => Ok(Self::Default),
+            path if path.contains('/') => match (path.strip_prefix("~/"), home) {
+                (Some(rest), Some(home)) => Ok(Self::File(home.join(rest.trim_start_matches('/')))),
+                (Some(_), None) => Err(format!("prompt {path}: no home folder for ~/; set HOME")),
+                (None, _) => Ok(Self::File(PathBuf::from(path))),
+            },
+            other => Err(format!(
+                "prompt must be default or a file path with a /, not \"{other}\""
+            )),
+        }
+    }
+}
+
 impl Settings {
+    /// The `prompt` setting, or `None` when no layer set it. A file path must
+    /// be absolute or start with `~/`, because a config file has no folder
+    /// that a relative path could start from.
+    pub fn prompt(&self) -> Result<Option<Prompt>, String> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let Some(text) = self.prompt.as_deref() else {
+            return Ok(None);
+        };
+        match Prompt::parse(text, home.as_deref()).map_err(|error| format!("config: {error}"))? {
+            Prompt::File(path) if path.is_relative() => Err(format!(
+                "config: prompt file {text} must be absolute or start with ~/"
+            )),
+            prompt => Ok(Some(prompt)),
+        }
+    }
+
     /// The `ui` setting, or `None` when no layer set it.
     ///
     /// An unknown value is an error that names the key, so a typo in a config
@@ -776,6 +822,17 @@ fn load_file(path: Option<&Path>, repo: bool) -> Result<Option<Layer>, String> {
     if let Err(reason) = settings.gateway.deadline() {
         return Err(format!("{}: {reason}", path.display()));
     }
+    if repo
+        && settings
+            .prompt
+            .as_deref()
+            .is_some_and(|text| text.contains('/'))
+    {
+        return Err(format!(
+            "{}: a prompt file may be set only in the global config or a profile",
+            path.display()
+        ));
+    }
     if repo && (!settings.permissions.allow.is_empty() || settings.permissions.default.is_some()) {
         return Err(format!(
             "{}: permissions.allow and permissions.default may be set only in the global config",
@@ -983,7 +1040,7 @@ pub fn resolve_list(merged: &[String], default: &[&str]) -> Vec<String> {
 }
 
 /// Merges the layers of a run, a later layer over an earlier one for `model`,
-/// `max_tokens`, `reasoning`, `tools`, `policy`, `mcp` and the `[codemode]`
+/// `max_tokens`, `reasoning`, `tools`, `policy`, `prompt`, `mcp` and the `[codemode]`
 /// table; `skip` lists are appended and de-duplicated in order. Providers and
 /// the sandbox come from the global file, and a profile's tables merge over
 /// them field by field.
@@ -1026,6 +1083,7 @@ fn apply(merged: &mut Settings, settings: &Settings, profile: bool) {
     if let Some(list) = &settings.mcp {
         fold(merged.mcp.get_or_insert_with(Vec::new), list, true);
     }
+    over(&mut merged.prompt, &settings.prompt);
     over(&mut merged.bash_reads, &settings.bash_reads);
     over(&mut merged.ui, &settings.ui);
     over(&mut merged.theme, &settings.theme);
@@ -2186,6 +2244,69 @@ mod tests {
         let error = found.ui().expect_err("an unknown value is an error");
         assert!(error.contains("ui"), "{error}");
         assert!(error.contains("bogus"), "{error}");
+    }
+
+    #[test]
+    fn the_prompt_setting_reads_a_name_and_a_later_layer_wins() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let global = write(dir.path(), "config.toml", "prompt = \"/p/a.md\"\n");
+        assert_eq!(
+            settings(Some(&global), None).prompt(),
+            Ok(Some(Prompt::File(PathBuf::from("/p/a.md"))))
+        );
+        let repo = write(dir.path(), "repo.toml", "prompt = \"default\"\n");
+        assert_eq!(
+            settings(Some(&global), Some(&repo)).prompt(),
+            Ok(Some(Prompt::Default))
+        );
+        let bad = write(dir.path(), "bad.toml", "prompt = \"short\"\n");
+        let error = settings(Some(&bad), None)
+            .prompt()
+            .expect_err("a typo is an error");
+        assert!(
+            error.contains("prompt") && error.contains("short"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_prompt_setting_takes_an_absolute_file_and_refuses_a_relative_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let global = write(dir.path(), "config.toml", "prompt = \"/p/paper.md\"\n");
+        assert_eq!(
+            settings(Some(&global), None).prompt(),
+            Ok(Some(Prompt::File(PathBuf::from("/p/paper.md"))))
+        );
+        let relative = write(dir.path(), "rel.toml", "prompt = \"prompts/paper.md\"\n");
+        let error = settings(Some(&relative), None)
+            .prompt()
+            .expect_err("a relative file has no base folder");
+        assert!(error.contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn a_prompt_path_expands_the_home_folder() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            Prompt::parse("~/p/paper.md", Some(home)),
+            Ok(Prompt::File(PathBuf::from("/home/u/p/paper.md")))
+        );
+        assert_eq!(
+            Prompt::parse("./paper.md", Some(home)),
+            Ok(Prompt::File(PathBuf::from("./paper.md")))
+        );
+        assert!(Prompt::parse("~/p.md", None).is_err());
+    }
+
+    #[test]
+    fn a_repo_file_may_name_a_prompt_but_not_a_prompt_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let named = write(dir.path(), "named.toml", "prompt = \"default\"\n");
+        assert!(load_file(Some(&named), true).is_ok());
+        let file = write(dir.path(), "file.toml", "prompt = \"/etc/passwd\"\n");
+        let error = load_file(Some(&file), true).expect_err("a repo may not swap the prompt");
+        assert!(error.contains("prompt file"), "{error}");
+        assert!(load_file(Some(&file), false).is_ok(), "the global file may");
     }
 
     #[test]

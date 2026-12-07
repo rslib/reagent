@@ -1,15 +1,46 @@
-//! The system prompt template for a headless run.
+//! The system prompt template of a run.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use tokio::io::AsyncReadExt as _;
+
 use reagent_ai::Text;
+use reagent_config::Prompt;
 use reagent_util::text;
 
 /// The prompt template, baked in at build time from `prompts/system.md`.
-const TEMPLATE: &str = include_str!(concat!(
+pub const TEMPLATE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../prompts/system.md"
 ));
+
+/// The most bytes a prompt file may hold.
+const FILE_LIMIT: u64 = 64 * 1024;
+
+/// The template `prompt` names: the built-in one, or the text of the user's
+/// file. A file that cannot be read, is not UTF-8 or holds more than 64 KB is
+/// an error, because a cut or empty system prompt would be silently wrong.
+pub async fn template(prompt: &Prompt) -> Result<Cow<'static, str>, String> {
+    let path = match prompt {
+        Prompt::Default => return Ok(Cow::Borrowed(TEMPLATE)),
+        Prompt::File(path) => path,
+    };
+    let error =
+        |reason: &dyn std::fmt::Display| format!("prompt file {}: {reason}", path.display());
+    let file = tokio::fs::File::open(path).await.map_err(|e| error(&e))?;
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| error(&e))?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(error(&"over 64 KB"));
+    }
+    String::from_utf8(bytes)
+        .map(Cow::Owned)
+        .map_err(|_| error(&"not UTF-8 text"))
+}
 
 /// Builds the system prompt for a run rooted at `cwd`, filling the template.
 #[cfg(test)]
@@ -26,11 +57,13 @@ const CUT_NOTE: &str = "\n[instructions cut at 32 KB]";
 /// The label shown for the global instructions file.
 const GLOBAL_LABEL: &str = "~/.config/reagent/AGENTS.md";
 
-/// Builds the system prompt for a run rooted at `cwd`, followed by `instructions`.
+/// Builds the system prompt for a run rooted at `cwd` from `template`,
+/// followed by `instructions`.
 ///
-/// An empty `instructions` gives the same text as [`system`].
-pub fn system_with(cwd: &str, instructions: &str) -> Text {
-    let mut text = TEMPLATE.replace("{cwd}", cwd);
+/// An empty `instructions` with the default prompt gives the same text as
+/// [`system`].
+pub fn system_with(template: &str, cwd: &str, instructions: &str) -> Text {
+    let mut text = template.replace("{cwd}", cwd);
     text.push_str(instructions);
     Text::from(text)
 }
@@ -215,7 +248,35 @@ mod tests {
 
     #[test]
     fn an_empty_instructions_leaves_the_template_alone() {
-        assert_eq!(system_with("/work", ""), system("/work"));
+        assert_eq!(system_with(TEMPLATE, "/work", ""), system("/work"));
+    }
+
+    #[tokio::test]
+    async fn a_prompt_file_is_the_template() {
+        let d = Dir::new("file");
+        d.write("paper.md", "You write papers in {cwd}.");
+        let prompt = Prompt::File(d.path().join("paper.md"));
+        let text = template(&prompt).await.expect("the file reads");
+        assert_eq!(
+            system_with(&text, "/work", "\n\nrepo rules").as_ref(),
+            "You write papers in /work.\n\nrepo rules"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_large_prompt_file_is_an_error() {
+        let d = Dir::new("bad");
+        let missing = template(&Prompt::File(d.path().join("none.md"))).await;
+        assert!(missing.is_err_and(|e| e.contains("none.md")));
+        d.write("big.md", &"x".repeat(64 * 1024 + 1));
+        let big = template(&Prompt::File(d.path().join("big.md"))).await;
+        assert!(big.is_err_and(|e| e.contains("64 KB")));
+        d.write("edge.md", &"x".repeat(64 * 1024));
+        assert!(
+            template(&Prompt::File(d.path().join("edge.md")))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -223,7 +284,7 @@ mod tests {
         let d = Dir::new("none");
         let got = instructions(None, Some(d.path()), d.path()).await;
         assert_eq!(got, "");
-        assert_eq!(system_with("/work", &got), system("/work"));
+        assert_eq!(system_with(TEMPLATE, "/work", &got), system("/work"));
     }
 
     #[tokio::test]

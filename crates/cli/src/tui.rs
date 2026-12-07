@@ -448,6 +448,7 @@ fn takes_value(flag: &str) -> bool {
             | "-t"
             | "--tools"
             | "--policy"
+            | "--prompt"
             | "--mcp"
             | "--mcp-spec"
             | "--cwd"

@@ -247,6 +247,8 @@ pub struct Args {
     pub cwd: PathBuf,
     /// The loop policies to enable, resolved and sorted.
     pub policy: Vec<String>,
+    /// The system prompt of the run.
+    pub prompt: reagent_config::Prompt,
     /// Folder names from the config that searches leave out.
     pub skip: Vec<String>,
     /// Whether a plain file read in bash runs as a `read` call.
@@ -424,6 +426,7 @@ fn usage() -> &'static str {
         "      --cwd <dir>      the working directory for the tools (default: current dir)\n",
         "      --profile <name>  read <config dir>/profiles/<name>.toml over the global config;\n",
         "                       REAGENT_PROFILE names one too\n",
+        "      --prompt <name>  the system prompt: default, or a file path with a / to replace it\n",
         "  -t, --tools <list>   tools: bash, edit, find, grep, read, write, codemode, ask, job;\n",
         "                       +name adds, -name removes, plain names replace (default: all but codemode, job)\n",
         "      --mcp <list>     MCP servers to start: +name adds, -name removes, plain names replace\n",
@@ -1033,6 +1036,7 @@ fn parse_from(
     let mut max_tokens = None;
     let mut reasoning = None;
     let mut deadline = None;
+    let mut prompt = None;
     let mut cwd = None;
     // Each `--tools`, `--policy` and `--mcp` value, in command-line order.
     let mut tools: Vec<Vec<String>> = Vec::new();
@@ -1163,6 +1167,19 @@ fn parse_from(
                     .map_err(|_| "missing value for --deadline".to_string())?;
                 let text = value.into_string().map_err(|_| bad("--deadline"))?;
                 deadline = Some(text.parse().map_err(|_| bad("--deadline"))?);
+            }
+            lexopt::Arg::Long("prompt") => {
+                let value = parser
+                    .value()
+                    .map_err(|_| "missing value for --prompt".to_string())?;
+                let text = value.into_string().map_err(|_| bad("--prompt"))?;
+                prompt = Some(
+                    reagent_config::Prompt::parse(
+                        &text,
+                        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                    )
+                    .map_err(|error| format!("--prompt: {error}"))?,
+                );
             }
             lexopt::Arg::Short('t') | lexopt::Arg::Long("tools") => {
                 let value = parser
@@ -1311,6 +1328,7 @@ fn parse_from(
             || max_tokens.is_some()
             || reasoning.is_some()
             || deadline.is_some()
+            || prompt.is_some()
             || !tools.is_empty()
             || !policy.is_empty()
             || !mcp.is_empty()
@@ -1536,6 +1554,10 @@ fn parse_from(
             .as_str(),
     )?;
 
+    // The config value is checked even when the flag wins, so a typo there
+    // is never hidden.
+    let configured = settings.prompt()?;
+    let prompt = prompt.or(configured).unwrap_or_default();
     Ok(Outcome::Run(Box::new(Args {
         task,
         sessions,
@@ -1582,6 +1604,7 @@ fn parse_from(
         warn_many_direct: servers.warn_many_direct,
         cwd,
         policy,
+        prompt,
         skip: reagent_config::resolve_list(&settings.skip, &[]),
         bash_reads: settings.bash_reads.unwrap_or(true),
         rules,
@@ -1956,6 +1979,37 @@ mod tests {
     fn can_mix_all_with_a_name() {
         let args = run(&["-p", "task", "--policy", "all,snapshot"]);
         assert_eq!(args.policy, vec!["budget", "completion", "snapshot"]);
+    }
+
+    #[test]
+    fn prompt_comes_from_the_flag_then_the_config() {
+        use reagent_config::Prompt;
+        assert_eq!(run(&["-p", "task"]).prompt, Prompt::Default);
+        let file = || Settings {
+            prompt: Some("/p/paper.md".to_string()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            run_with(&["-p", "task"], file()).prompt,
+            Prompt::File(PathBuf::from("/p/paper.md"))
+        );
+        assert_eq!(
+            run_with(&["-p", "task", "--prompt", "default"], file()).prompt,
+            Prompt::Default
+        );
+        assert_eq!(
+            run_with(&["-p", "task", "--prompt", "./paper.md"], file()).prompt,
+            Prompt::File(PathBuf::from("./paper.md")),
+            "a flag path may be relative, to the current folder"
+        );
+        assert!(parse(&["-p", "task", "--prompt", "short"]).is_err());
+        let bad = Settings {
+            prompt: Some("short".to_string()),
+            ..Settings::default()
+        };
+        assert!(parse_with(&["-p", "task"], bad.clone()).is_err());
+        assert!(parse_with(&["-p", "task", "--prompt", "default"], bad).is_err());
+        assert!(parse(&["models", "--prompt", "default"]).is_err());
     }
 
     #[test]

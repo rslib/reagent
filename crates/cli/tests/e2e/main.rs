@@ -16,6 +16,7 @@ mod permissions;
 mod plugin;
 mod presets;
 mod print;
+mod prompt_file;
 mod provider;
 mod rpc;
 mod sandbox;

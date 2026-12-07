@@ -812,7 +812,15 @@ pub async fn run(mut args: Args) -> ExitCode {
     if let Some(worker) = worker.as_mut() {
         worker.skills(skills.found);
     }
-    let system = prompt::system_with(cwd.to_string_lossy().as_ref(), &instructions);
+    let template = match prompt::template(&args.prompt).await {
+        Ok(template) => template,
+        Err(message) => {
+            eprintln!("reagent: {message}");
+            stop_servers(servers).await;
+            return ExitCode::from(2);
+        }
+    };
+    let system = prompt::system_with(&template, cwd.to_string_lossy().as_ref(), &instructions);
     let config = AgentConfig {
         model: args.model.clone(),
         max_tokens: args.max_tokens,
