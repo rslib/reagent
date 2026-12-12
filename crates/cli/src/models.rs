@@ -308,6 +308,7 @@ async fn list(
     Ok(cache
         .models
         .into_iter()
+        .filter(|entry| !reagent_config::blocked_by(&target.block_models, &entry.id))
         .map(|entry| line(target.name.as_str(), &entry))
         .collect())
 }

@@ -2431,7 +2431,11 @@ async fn limits_of(
 /// provider builds that provider and switches the session to it; a switch that
 /// fails leaves the session as it was and says why, naming the provider.
 async fn switched(shared: &Shared, text: &str) -> Result<Asked, RpcError> {
+    let current = shared.model().provider.clone();
     let Some((name, id)) = text.split_once('/') else {
+        if let Some(provider) = &current {
+            refuse_blocked(provider, text).await?;
+        }
         return Ok(Asked {
             model: Text::from(text),
             swap: None,
@@ -2439,8 +2443,8 @@ async fn switched(shared: &Shared, text: &str) -> Result<Asked, RpcError> {
             max_tokens: None,
         });
     };
-    let current = shared.model().provider.clone();
     if current.as_deref() == Some(name) {
+        refuse_blocked(name, id).await?;
         return Ok(Asked {
             model: Text::from(id),
             swap: None,
@@ -2477,6 +2481,15 @@ async fn switched(shared: &Shared, text: &str) -> Result<Asked, RpcError> {
         // The config of the new provider names the cap its model takes.
         max_tokens: Some(next.max_tokens),
     })
+}
+
+/// Fails when `block_models` of `provider` blocks the model `id`.
+async fn refuse_blocked(provider: &str, id: &str) -> Result<(), RpcError> {
+    let (name, model) = (provider.to_string(), id.to_string());
+    let checked = tokio::task::spawn_blocking(move || crate::args::check_blocked(&name, &model))
+        .await
+        .map_err(|error| failed(provider, &format!("the config could not be read: {error}")))?;
+    checked.map_err(RpcError::invalid_params)
 }
 
 /// The error a `set` answers when the switch to the provider `name` fails.

@@ -258,7 +258,12 @@ fn models_in(
         let Some(note) = note_of(name, table, saved, set) else {
             continue;
         };
-        let (models, failed_at) = cache.map_or_else(Default::default, |dir| entries_in(dir, name));
+        let (mut models, failed_at) =
+            cache.map_or_else(Default::default, |dir| entries_in(dir, name));
+        if !table.block_models.is_empty() {
+            let prefix = name.len() + 1;
+            models.retain(|model| !table.blocks(model.id.get(prefix..).unwrap_or_default()));
+        }
         let note = match failed_at {
             Some(at) => Arc::from(format!(
                 "{note}, list failed {}",
@@ -272,10 +277,16 @@ fn models_in(
             models,
         });
     }
-    Models {
-        recent: folder.map_or_else(Vec::new, recent_in),
-        providers,
-    }
+    let mut recent = folder.map_or_else(Vec::new, recent_in);
+    recent.retain(|id| {
+        id.split_once('/').is_none_or(|(name, model)| {
+            !settings
+                .providers
+                .get(name)
+                .is_some_and(|table| table.blocks(model))
+        })
+    });
+    Models { recent, providers }
 }
 
 /// The saved credentials the sheet reads: the logins and `auth.toml`.
@@ -559,6 +570,45 @@ mod tests {
         );
         assert_eq!(&*models.providers[3].note, "logged in");
         assert_eq!(&*models.providers[4].note, "key from $OPENROUTER_API_KEY");
+    }
+
+    #[test]
+    fn models_tui_host_leaves_out_the_models_a_provider_blocks() {
+        let cache_dir = tempfile::tempdir().expect("temp dir");
+        cache(cache_dir.path());
+        let mut settings = settings();
+        settings
+            .providers
+            .get_mut("paid")
+            .expect("a table")
+            .block_models = vec!["FA*".to_string()];
+        let (logins, keys) = (logins(), Keys::default());
+        let saved = Saved {
+            logins: &logins,
+            keys: &keys,
+        };
+        let folder = tempfile::tempdir().expect("temp dir");
+        let models = models_in(
+            &settings,
+            &saved,
+            &env,
+            Some(cache_dir.path()),
+            Some(folder.path()),
+        );
+        let paid = models
+            .providers
+            .iter()
+            .find(|one| &*one.name == "paid")
+            .expect("paid is listed");
+        assert!(paid.models.is_empty(), "fast is blocked by FA*");
+        let open = models_in(
+            &self::settings(),
+            &saved,
+            &env,
+            Some(cache_dir.path()),
+            None,
+        );
+        assert_eq!(open.providers[1].models.len(), 1);
     }
 
     #[test]

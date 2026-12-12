@@ -18,6 +18,22 @@ run with `MISTRAL_API_KEY` set needs no table at all.
 saves the login of a provider that has one.
 When the last fetch of a provider failed, the model sheet of the TUI adds `list failed` and its age to the row of that provider.
 
+## Blocking models
+
+`block_models` in a provider table lists globs of model ids that provider may not run.
+Use it for a provider you keep for small models, so an agent cannot pick a big one from its list:
+
+```toml
+[providers.commandcode]
+block_models = ["claude-*", "gpt-*", "google/*"]
+```
+
+- A glob matches the id as the provider names it, the part after `<provider>/`.
+  `*` matches any run of characters, `/` included, and case does not matter.
+- A blocked model is left out of `reagent models`, the model sheet of the TUI and the list `reagent acp` offers a client.
+- `--model commandcode/claude-fable-5-2`, a model switch in a running session and an ACP model choice fail with `commandcode/claude-fable-5-2 is blocked by block_models in [providers.commandcode]`.
+- A profile that sets `block_models` replaces the list of the global file.
+
 ## Keys in auth.toml
 
 Keep API keys in `auth.toml`, next to `config.toml` in `~/.config/reagent`.

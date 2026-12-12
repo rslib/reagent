@@ -306,6 +306,9 @@ pub struct Target {
     /// The models.dev provider id its list is filled from, when the config
     /// names one.
     pub models_dev: Option<String>,
+    /// The globs of the model ids the provider may not run; the list leaves
+    /// them out.
+    pub block_models: Vec<String>,
 }
 
 /// The `models` command.
@@ -626,6 +629,17 @@ pub fn reparse(model: &str) -> Result<Outcome, String> {
         worker,
         false,
     )
+}
+
+/// Refuses the model `id` of the provider `provider` when its `block_models`
+/// blocks it. Any other result of reading the arguments is no refusal. It reads
+/// the config files, so call it inside `spawn_blocking`.
+pub fn check_blocked(provider: &str, id: &str) -> Result<(), String> {
+    let blocked = reagent_config::Provider::blocked_message(provider, id);
+    match reparse(&format!("{provider}/{id}")) {
+        Err(message) if message == blocked => Err(message),
+        _ => Ok(()),
+    }
 }
 
 /// Checks the policy and tool lists of `layer`, expanding `all` and `none`,
@@ -953,6 +967,7 @@ fn model_targets(settings: &Settings, name: Option<&str>) -> Result<Vec<Target>,
                 implicit: name_given.is_none() && !settings.providers.contains_key(name),
                 models_path: built_in.map_or("/models", |preset| preset.models_path),
                 models_dev: table.models_dev,
+                block_models: table.block_models,
             })
         })
         .collect()
@@ -1401,6 +1416,11 @@ fn parse_from(
         None => (None, model_text.clone()),
     };
     let table = provider_name.and_then(|name| settings.providers.get(name));
+    if let (Some(name), Some(table)) = (provider_name, table)
+        && table.blocks(&model_id)
+    {
+        return Err(reagent_config::Provider::blocked_message(name, &model_id));
+    }
     let built_in = match provider_name {
         Some(name) => preset_for(name, table)?,
         None => None,
@@ -1763,6 +1783,32 @@ mod tests {
             error.starts_with("unknown argument") && error.contains("edit"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn block_models_refuses_a_blocked_model_and_names_the_setting() {
+        let settings = Settings {
+            providers: [(
+                "fi".to_string(),
+                Provider {
+                    block_models: vec!["claude-*".into()],
+                    ..Provider::default()
+                },
+            )]
+            .into(),
+            ..Settings::default()
+        };
+        let error = parse_with(
+            &["-p", "hi", "--model", "fi/claude-fable-5-2"],
+            settings.clone(),
+        )
+        .expect_err("the model is blocked");
+        assert_eq!(
+            error,
+            "fi/claude-fable-5-2 is blocked by block_models in [providers.fi]"
+        );
+        let args = run_with(&["-p", "hi", "--model", "fi/glm"], settings);
+        assert_eq!(args.model, "glm");
     }
 
     fn providers(provider: Provider) -> std::collections::BTreeMap<String, Provider> {

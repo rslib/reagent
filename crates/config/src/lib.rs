@@ -580,6 +580,32 @@ pub struct Provider {
     /// The per-model tables by model id.
     #[serde(default)]
     pub models: BTreeMap<String, Model>,
+    /// Globs of the model ids this provider may not run, as the provider names
+    /// them, so without the `<provider>/` part. `*` matches any run of
+    /// characters, `/` included, and case does not matter. A blocked model is
+    /// left out of every model list and refused by `--model` and a model
+    /// switch. A profile that sets the list replaces the global one.
+    #[serde(default)]
+    pub block_models: Vec<String>,
+}
+
+impl Provider {
+    /// Whether `block_models` blocks the model `id`.
+    pub fn blocks(&self, id: &str) -> bool {
+        blocked_by(&self.block_models, id)
+    }
+
+    /// The refusal for the model `id` of the provider `name`.
+    pub fn blocked_message(name: &str, id: &str) -> String {
+        format!("{name}/{id} is blocked by block_models in [providers.{name}]")
+    }
+}
+
+/// Whether any glob of `block_models` matches the model `id`.
+pub fn blocked_by(block_models: &[String], id: &str) -> bool {
+    block_models
+        .iter()
+        .any(|glob| glob::glob_any_folded(glob.as_bytes(), id.as_bytes()))
 }
 
 /// A `[providers.<name>.models."<id>"]` table.
@@ -1132,6 +1158,9 @@ fn merge_provider(base: &mut Provider, profile: &Provider) {
     over(&mut base.api_key, &profile.api_key);
     over(&mut base.compat, &profile.compat);
     over(&mut base.reasoning, &profile.reasoning);
+    if !profile.block_models.is_empty() {
+        base.block_models.clone_from(&profile.block_models);
+    }
     base.headers.extend(profile.headers.clone());
     for (id, model) in &profile.models {
         match base.models.get_mut(id) {
@@ -2107,6 +2136,71 @@ mod tests {
             merged.providers["work"].base_url.as_deref(),
             Some("https://work.example/v1")
         );
+    }
+
+    #[test]
+    fn block_models_blocks_by_glob_without_regard_to_case() {
+        let table = |globs: &[&str]| Provider {
+            block_models: globs.iter().map(ToString::to_string).collect(),
+            ..Provider::default()
+        };
+        let none = table(&[]);
+        assert!(!none.blocks("claude-fable-5-2"));
+        let exact = table(&["gpt-6"]);
+        assert!(exact.blocks("gpt-6"));
+        assert!(exact.blocks("GPT-6"));
+        assert!(!exact.blocks("gpt-6.3"));
+        let prefix = table(&["claude-*"]);
+        assert!(prefix.blocks("claude-fable-5-2"));
+        assert!(prefix.blocks("Claude-"));
+        assert!(!prefix.blocks("my-claude-x"));
+        let middle = table(&["gpt-*-astra"]);
+        assert!(middle.blocks("gpt-6.3-astra"));
+        assert!(!middle.blocks("gpt-6.3-mini"));
+        let slash = table(&["google/*"]);
+        assert!(slash.blocks("google/gemini-3"));
+        assert!(slash.blocks("google/a/b"));
+        assert!(!slash.blocks("deepseek/google/x"));
+        let wide = table(&["a*"]);
+        assert!(wide.blocks("a/b/c"));
+        let two = table(&["x", "y*"]);
+        assert!(two.blocks("yes") && two.blocks("x") && !two.blocks("z"));
+    }
+
+    #[test]
+    fn block_models_reads_from_a_provider_table_and_names_its_refusal() {
+        let table: Provider =
+            toml::from_str("block_models = [\"claude-*\", \"gpt-*\"]\n").expect("parses");
+        assert_eq!(table.block_models, ["claude-*", "gpt-*"]);
+        assert!(Provider::default().block_models.is_empty());
+        assert_eq!(
+            Provider::blocked_message("commandcode", "claude-fable-5-2"),
+            "commandcode/claude-fable-5-2 is blocked by block_models in [providers.commandcode]"
+        );
+    }
+
+    #[test]
+    fn profile_layer_block_models_comes_from_the_profile_when_it_sets_the_list() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let global = write(
+            dir.path(),
+            "global.toml",
+            "[providers.cc]\nblock_models = [\"claude-*\"]\n",
+        );
+        let silent = write(
+            dir.path(),
+            "profiles/a.toml",
+            "[providers.cc]\nreasoning = \"low\"\n",
+        );
+        let merged = with_profile(Some(&global), Some(&silent), None);
+        assert_eq!(merged.providers["cc"].block_models, ["claude-*"]);
+        let sets = write(
+            dir.path(),
+            "profiles/b.toml",
+            "[providers.cc]\nblock_models = [\"gpt-*\"]\n",
+        );
+        let merged = with_profile(Some(&global), Some(&sets), None);
+        assert_eq!(merged.providers["cc"].block_models, ["gpt-*"]);
     }
 
     #[test]
