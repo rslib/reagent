@@ -632,13 +632,27 @@ pub fn reparse(model: &str) -> Result<Outcome, String> {
 }
 
 /// Refuses the model `id` of the provider `provider` when its `block_models`
-/// blocks it. Any other result of reading the arguments is no refusal. It reads
+/// blocks it. When the arguments fail to parse for another reason, it reads the
+/// provider table straight from the config files, and a config it cannot read
+/// refuses too, so a broken config never lets a blocked model through. It reads
 /// the config files, so call it inside `spawn_blocking`.
 pub fn check_blocked(provider: &str, id: &str) -> Result<(), String> {
     let blocked = reagent_config::Provider::blocked_message(provider, id);
     match reparse(&format!("{provider}/{id}")) {
+        Ok(_) => Ok(()),
         Err(message) if message == blocked => Err(message),
-        _ => Ok(()),
+        Err(_) => {
+            let profile = profile_from(None, std::env::var("REAGENT_PROFILE").ok());
+            let layers =
+                reagent_config::load_for(Path::new("."), profile.as_deref()).map_err(|error| {
+                    format!("{provider}/{id}: block_models could not be checked: {error}")
+                })?;
+            let settings = reagent_config::merge_all(&layers);
+            match settings.providers.get(provider) {
+                Some(table) if table.blocks(id) => Err(blocked),
+                _ => Ok(()),
+            }
+        }
     }
 }
 
