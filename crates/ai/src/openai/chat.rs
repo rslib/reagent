@@ -6,12 +6,11 @@ use std::sync::Mutex;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::TryStreamExt;
 use futures_util::stream::BoxStream;
-use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, value::RawValue};
 
 use crate::Error;
-use crate::http::ExtraHeaders;
+use crate::http::{ExtraHeaders, Session, session_header};
 use crate::key::Credential;
 use crate::openai::{BodyCache, BodyParts, JsonStr};
 use crate::providers::{Compat, MaxTokensField, PreservedThinking, ReasoningField};
@@ -33,7 +32,7 @@ pub struct OpenAiChat {
     base_url: String,
     compat: Compat,
     headers: ExtraHeaders,
-    session: Option<(HeaderName, HeaderValue)>,
+    session: Option<Session>,
     head: Mutex<Option<Head>>,
     bodies: Mutex<BodyCache<MessageBody>>,
 }
@@ -196,12 +195,8 @@ impl Provider for OpenAiChat {
                 .post(url)
                 .header(key_name, key_value)
                 .header("content-type", "application/json");
-            let request = match &session {
-                Some((name, value)) if !headers.has(name) => request.header(name, value),
-                _ => request,
-            };
             let response = headers
-                .apply(request)
+                .apply_with_session(request, session.as_ref())
                 // The body is streamed in pieces, so its length is stated here
                 // and the request is not chunked.
                 .header(reqwest::header::CONTENT_LENGTH, length)
@@ -1337,22 +1332,6 @@ fn usage_of(json: UsageJson) -> Usage {
             .unwrap_or_default(),
         cost: json.cost,
     }
-}
-
-/// Builds the one session header this provider sends, under `name`.
-///
-/// The id is the current time in nanoseconds and the process id as lowercase
-/// hex. A name or an id the HTTP layer rejects drops the header.
-fn session_header(name: &str) -> Option<(HeaderName, HeaderValue)> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let id = format!("reagent-{nanos:x}{:x}", std::process::id());
-    Some((
-        HeaderName::from_bytes(name.as_bytes()).ok()?,
-        HeaderValue::from_str(&id).ok()?,
-    ))
 }
 
 fn data_of(line: &[u8]) -> Option<&[u8]> {

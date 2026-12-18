@@ -2350,7 +2350,8 @@ pub(crate) async fn build_provider(
         crate::args::Wire::Anthropic => Box::new(
             reagent_ai::anthropic::Anthropic::new("", base_url)
                 .with_credential(credential)
-                .with_headers(header),
+                .with_headers(header)
+                .with_session_header(args.compat.and_then(|compat| compat.session_header)),
         ),
         crate::args::Wire::OpenAiChat => {
             let chat = reagent_ai::openai::chat::OpenAiChat::new("", base_url)

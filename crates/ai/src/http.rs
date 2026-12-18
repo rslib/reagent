@@ -65,6 +65,38 @@ impl ExtraHeaders {
         }
         builder
     }
+
+    /// Adds `session`, unless the caller set the same name, then every header.
+    pub(crate) fn apply_with_session(
+        &self,
+        builder: reqwest::RequestBuilder,
+        session: Option<&Session>,
+    ) -> reqwest::RequestBuilder {
+        let builder = match session {
+            Some((name, value)) if !self.has(name) => builder.header(name, value),
+            _ => builder,
+        };
+        self.apply(builder)
+    }
+}
+
+/// A session header: its name and the id of the run.
+pub(crate) type Session = (HeaderName, HeaderValue);
+
+/// Builds the one session header a provider sends, under `name`.
+///
+/// The id is the current time in nanoseconds and the process id as lowercase
+/// hex. A name or an id the HTTP layer rejects drops the header.
+pub(crate) fn session_header(name: &str) -> Option<Session> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let id = format!("reagent-{nanos:x}{:x}", std::process::id());
+    Some((
+        HeaderName::from_bytes(name.as_bytes()).ok()?,
+        HeaderValue::from_str(&id).ok()?,
+    ))
 }
 
 impl std::fmt::Debug for ExtraHeaders {

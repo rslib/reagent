@@ -11,7 +11,7 @@ use futures_util::stream::BoxStream;
 
 use self::request::{BodyCache, RequestBuilder};
 use self::stream::StreamParser;
-use crate::http::ExtraHeaders;
+use crate::http::{ExtraHeaders, Session, session_header};
 use crate::key::Credential;
 use crate::openai::BodyParts;
 use crate::{Error, Provider, Request, StreamEvent, Text, ToolSpec};
@@ -26,6 +26,7 @@ pub struct Anthropic {
     credential: Result<Credential, String>,
     base_url: String,
     headers: ExtraHeaders,
+    session: Option<Session>,
     head: Mutex<Option<Head>>,
     bodies: Mutex<BodyCache>,
 }
@@ -48,6 +49,7 @@ impl Anthropic {
             credential: Credential::x_api_key(&api_key.into()),
             base_url: base_url.into(),
             headers: ExtraHeaders::default(),
+            session: None,
             head: Mutex::new(None),
             bodies: Mutex::new(BodyCache::default()),
         }
@@ -60,6 +62,14 @@ impl Anthropic {
     /// prints header names only, never values.
     pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
         self.headers = ExtraHeaders::new(headers);
+        self
+    }
+
+    /// Sends a session header under `name`, with one id for the life of this
+    /// provider value, so a gateway keeps the run on one prompt cache.
+    /// `None` sends none.
+    pub fn with_session_header(mut self, name: Option<&str>) -> Self {
+        self.session = name.and_then(session_header);
         self
     }
 
@@ -130,6 +140,7 @@ impl Provider for Anthropic {
         let url = format!("{}/v1/messages", self.base_url);
         let client = self.client.clone();
         let headers = self.headers.clone();
+        let session = self.session.clone();
         let credential = self.credential.clone();
 
         let connect = futures_util::stream::once(async move {
@@ -143,7 +154,7 @@ impl Provider for Anthropic {
                 .header("anthropic-version", "2023-06-01")
                 .header("content-type", "application/json");
             let response = headers
-                .apply(request)
+                .apply_with_session(request, session.as_ref())
                 // The body is streamed in pieces, so its length is stated here
                 // and the request is not chunked.
                 .header(reqwest::header::CONTENT_LENGTH, length)
@@ -245,6 +256,31 @@ mod tests {
         assert_eq!(recorded.header("x-extra"), Some("yes"));
         assert_eq!(recorded.header("x-api-key"), Some("test-key"));
         assert_eq!(recorded.header("content-type"), Some("application/json"));
+    }
+
+    #[tokio::test]
+    async fn the_session_header_reaches_the_anthropic_request() {
+        let (base, recorded) = crate::http::test_server::serve(EXTRA_REPLY).await;
+        let provider =
+            Anthropic::new("test-key", base).with_session_header(Some("commandcode-session-id"));
+        let request = crate::Request {
+            model: "test-model",
+            max_tokens: 16,
+            system: None,
+            tools: &[],
+            tool_choice: crate::ToolChoice::Auto,
+            messages: &[],
+            images: true,
+            reasoning: None,
+            cache_key: None,
+        };
+        let events: Vec<_> = provider.stream(&request).collect().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let recorded = recorded.await.expect("the server recorded the request");
+        let id = recorded
+            .header("commandcode-session-id")
+            .expect("a session header");
+        assert!(id.starts_with("reagent-"), "{id}");
     }
 
     /// The body leaves in pieces, so its length is the `content-length` header

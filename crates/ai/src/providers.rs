@@ -672,14 +672,15 @@ mod tests {
     }
 
     #[test]
-    fn gateway_opencode_go_preset_sets_the_session_header() {
+    fn gateway_only_opencode_go_and_commandcode_set_a_session_header() {
         let opencode = get("opencode-go").unwrap();
         assert_eq!(
             opencode.default_route().compat.session_header,
             Some("x-opencode-session")
         );
         assert_eq!(opencode.default_route().wire, Wire::OpenAiChat);
-        for preset in ALL.iter().filter(|preset| preset.name != "opencode-go") {
+        let sends = ["opencode-go", "commandcode"];
+        for preset in ALL.iter().filter(|preset| !sends.contains(&preset.name)) {
             assert_eq!(
                 preset.default_route().compat.session_header,
                 None,
@@ -841,6 +842,19 @@ mod tests {
             .route("claude-haiku-5-5", Some(Wire::OpenAiChat))
             .unwrap();
         assert_eq!(named.base_url, "https://api.commandcode.ai/provider/v1");
+    }
+
+    #[test]
+    fn route_every_commandcode_route_sends_the_session_header() {
+        let commandcode = get("commandcode").unwrap();
+        for route in commandcode.routes {
+            assert_eq!(
+                route.compat.session_header,
+                Some("commandcode-session-id"),
+                "{}",
+                route.name
+            );
+        }
     }
 
     #[test]

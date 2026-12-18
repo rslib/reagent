@@ -13,7 +13,7 @@ use serde::Deserialize;
 use self::request::{MessageBody, RequestBuilder};
 use self::stream::StreamParser;
 use crate::Error;
-use crate::http::ExtraHeaders;
+use crate::http::{ExtraHeaders, Session, session_header};
 use crate::key::Credential;
 use crate::openai::{BodyCache, BodyParts};
 use crate::providers::Compat;
@@ -106,6 +106,7 @@ pub struct OpenAiResponses {
     base_url: String,
     compat: Compat,
     headers: ExtraHeaders,
+    session: Option<Session>,
     head: Mutex<Option<Head>>,
     bodies: Mutex<BodyCache<MessageBody>>,
 }
@@ -132,6 +133,7 @@ impl OpenAiResponses {
             base_url: base_url.into(),
             compat: Compat::DEFAULT,
             headers: ExtraHeaders::default(),
+            session: None,
             head: Mutex::new(None),
             bodies: Mutex::new(BodyCache::default()),
         }
@@ -155,8 +157,12 @@ impl OpenAiResponses {
     }
 
     /// Replaces how the endpoint differs from the plain wire.
+    ///
+    /// A compat that names a session header gets one id for the life of this
+    /// provider value, so every request of the run carries the same id.
     pub fn with_compat(mut self, compat: Compat) -> Self {
         self.compat = compat;
+        self.session = compat.session_header.and_then(session_header);
         self.head = Mutex::new(None);
         self
     }
@@ -237,6 +243,7 @@ impl Provider for OpenAiResponses {
         let url = format!("{}/responses", self.base_url);
         let client = self.client.clone();
         let headers = self.headers.clone();
+        let session = self.session.clone();
         let credential = self.credential.clone();
 
         let connect = futures_util::stream::once(async move {
@@ -249,7 +256,7 @@ impl Provider for OpenAiResponses {
                 .header(key_name, key_value)
                 .header("content-type", "application/json");
             let response = headers
-                .apply(request)
+                .apply_with_session(request, session.as_ref())
                 // The body is streamed in pieces, so its length is stated here
                 // and the request is not chunked.
                 .header(reqwest::header::CONTENT_LENGTH, length)
@@ -507,6 +514,33 @@ mod tests {
         assert_eq!(recorded.request_line, "POST /responses HTTP/1.1");
         assert_eq!(recorded.header("x-extra"), Some("yes"));
         assert_eq!(recorded.header("authorization"), Some("Bearer test-key"));
+    }
+
+    #[tokio::test]
+    async fn the_session_header_reaches_the_responses_request() {
+        let (base, recorded) = crate::http::test_server::serve(EXTRA_REPLY).await;
+        let provider = OpenAiResponses::new("test-key", base).with_compat(Compat {
+            session_header: Some("commandcode-session-id"),
+            ..Compat::DEFAULT
+        });
+        let request = crate::Request {
+            model: "test-model",
+            max_tokens: 16,
+            system: None,
+            tools: &[],
+            tool_choice: crate::ToolChoice::Auto,
+            messages: &[],
+            images: true,
+            reasoning: None,
+            cache_key: None,
+        };
+        let events: Vec<_> = provider.stream(&request).collect().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let recorded = recorded.await.expect("the server recorded the request");
+        let id = recorded
+            .header("commandcode-session-id")
+            .expect("a session header");
+        assert!(id.starts_with("reagent-"), "{id}");
     }
 
     /// The body leaves in pieces, so its length is the `content-length` header
